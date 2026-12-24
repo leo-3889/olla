@@ -2,6 +2,7 @@
   import { models } from '../lib/stores/models.svelte';
   import SortableTable from '../components/SortableTable.svelte';
   import type { Column, SortState } from '../components/SortableTable.svelte';
+  import ModelUsage from '../components/ModelUsage.svelte';
   import StatusBanner from '../components/StatusBanner.svelte';
   import { fmtAgo } from '../lib/format';
   import { stableId } from '../lib/dom-id';
@@ -40,10 +41,8 @@
   // Re-evaluated each tick so last_seen_at stays "Xs ago" live.
   const now = $derived(liveNow());
 
-  // Discovery-only columns. Per-model traffic figures (requests/success/
-  // p95/p99) are intentionally absent: nothing on the proxy path populates
-  // them, so they would always read zero and mislead the operator. Wiring
-  // that up on the proxy path is deferred to a later change.
+  // Discovery-only columns. Per-model traffic lives in ModelUsage above: it
+  // covers models that are no longer offered, which have no row here.
   const columns: Column[] = [
     { key: 'name', label: 'Model', sortable: true },
     { key: 'params', label: 'Params', sortable: true },
@@ -118,6 +117,9 @@
   aria-labelledby="tab-models"
   tabindex="0"
 >
+  <ModelUsage />
+
+  <div class="section-head"><h2>Available models</h2></div>
   <StatusBanner store={models} />
 
   <!-- data-state lives on this inner wrapper, not the panel root: opacity/

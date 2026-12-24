@@ -501,6 +501,16 @@ func (c *Collector) RecordModelError(model string, endpoint *domain.Endpoint, er
 	c.modelCollector.RecordModelError(model, endpoint, errorType)
 }
 
+// RecordModelAbort implements ports.ModelUsageRecorder.
+func (c *Collector) RecordModelAbort(model string) {
+	c.modelCollector.RecordModelAbort(model)
+}
+
+// RecordModelUsage implements ports.ModelUsageRecorder.
+func (c *Collector) RecordModelUsage(model string, usage ports.ModelUsage) {
+	c.modelCollector.RecordModelUsage(model, usage)
+}
+
 func (c *Collector) GetModelStats() map[string]ports.ModelStats {
 	return c.modelCollector.GetModelStats()
 }

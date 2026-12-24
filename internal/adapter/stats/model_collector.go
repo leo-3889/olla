@@ -1,8 +1,6 @@
 package stats
 
 import (
-	"cmp"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,15 +10,16 @@ import (
 	"github.com/thushan/olla/internal/core/ports"
 )
 
+// OtherModels is the row that collects models first seen after
+// MaxTrackedModels names are already tracked.
+const OtherModels = "(other)"
+
 // ModelCollector tracks model-specific statistics
 type ModelCollector struct {
 	models         *xsync.Map[string, *modelData]
 	modelEndpoints *xsync.Map[string, *xsync.Map[string, *modelEndpointData]]
 
 	config *ModelCollectorConfig
-
-	lastCleanup int64
-	cleanupMu   sync.Mutex
 }
 
 type modelData struct {
@@ -31,13 +30,26 @@ type modelData struct {
 	successfulRequests *xsync.Counter
 	failedRequests     *xsync.Counter
 	totalBytes         *xsync.Counter
-	totalLatency       *xsync.Counter
+	totalLatency       *xsync.Counter // successful requests only
 
 	// Routing effectiveness
 	routingHits      *xsync.Counter
 	routingMisses    *xsync.Counter
 	routingFallbacks *xsync.Counter
-	name             string
+
+	abortedRequests *xsync.Counter
+	tokenRequests   *xsync.Counter
+	inputTokens     *xsync.Counter
+	outputTokens    *xsync.Counter
+	cachedTokens    *xsync.Counter
+	ttftRequests    *xsync.Counter
+	totalTTFT       *xsync.Counter
+
+	// Tokens and time of the requests whose generation time is known.
+	speedTokens *xsync.Counter
+	speedMicros *xsync.Counter
+
+	name string
 
 	lastRequested int64 // Keep atomic for timestamp
 
@@ -47,7 +59,7 @@ type modelData struct {
 type modelEndpointData struct {
 	requestCount      *xsync.Counter
 	successCount      *xsync.Counter
-	totalLatency      *xsync.Counter
+	totalLatency      *xsync.Counter // successful requests only
 	endpointName      string
 	modelName         string
 	lastUsed          atomic.Int64
@@ -64,7 +76,6 @@ func NewModelCollectorWithConfig(config *ModelCollectorConfig) *ModelCollector {
 	return &ModelCollector{
 		models:         xsync.NewMap[string, *modelData](),
 		modelEndpoints: xsync.NewMap[string, *xsync.Map[string, *modelEndpointData]](),
-		lastCleanup:    time.Now().UnixNano(),
 		config:         config,
 	}
 }
@@ -78,14 +89,15 @@ func (mc *ModelCollector) RecordModelRequest(model string, endpoint *domain.Endp
 	latencyMs := latency.Milliseconds()
 
 	// Update model stats
+	model = mc.trackedName(model)
 	data := mc.getOrInitModel(model, now)
 	data.totalRequests.Inc()
 	data.totalBytes.Add(bytes)
-	data.totalLatency.Add(latencyMs)
 	atomic.StoreInt64(&data.lastRequested, now)
 
 	if status == StatusSuccess {
 		data.successfulRequests.Inc()
+		data.totalLatency.Add(latencyMs)
 		mc.recordLatency(data, latencyMs)
 	} else {
 		data.failedRequests.Inc()
@@ -95,14 +107,58 @@ func (mc *ModelCollector) RecordModelRequest(model string, endpoint *domain.Endp
 	if mc.config.EnableDetailedStats && endpoint != nil {
 		mc.updateModelEndpointStats(model, endpoint, status, latencyMs, now)
 	}
+}
 
-	mc.tryCleanup(now)
+// RecordModelAbort counts a request the client gave up on. It is kept apart
+// from successes and failures, so neither the success rate nor latency moves.
+func (mc *ModelCollector) RecordModelAbort(model string) {
+	if model == "" {
+		return
+	}
+	now := time.Now().UnixNano()
+	data := mc.getOrInitModel(mc.trackedName(model), now)
+	data.abortedRequests.Inc()
+	atomic.StoreInt64(&data.lastRequested, now)
+}
+
+// RecordModelUsage adds what a successful response reported about itself.
+// The request must already have been counted by RecordModelRequest.
+func (mc *ModelCollector) RecordModelUsage(model string, usage ports.ModelUsage) {
+	if model == "" {
+		return
+	}
+	data := mc.getOrInitModel(mc.trackedName(model), time.Now().UnixNano())
+	if usage.TTFTMs > 0 {
+		data.ttftRequests.Inc()
+		data.totalTTFT.Add(usage.TTFTMs)
+	}
+	if !usage.HasTokens {
+		return
+	}
+	data.tokenRequests.Inc()
+	data.inputTokens.Add(usage.InputTokens)
+	data.outputTokens.Add(usage.OutputTokens)
+	data.cachedTokens.Add(usage.CachedTokens)
+	if usage.OutputTokens > 0 && usage.GenerationMs > 0 {
+		data.speedTokens.Add(usage.OutputTokens)
+		data.speedMicros.Add(int64(usage.GenerationMs * 1000))
+	}
+}
+
+// trackedName returns the row a model is counted under. The size check races
+// with concurrent first requests, so the cap can be overshot by a few rows.
+func (mc *ModelCollector) trackedName(model string) string {
+	if _, ok := mc.models.Load(model); ok || mc.models.Size() < mc.config.MaxTrackedModels {
+		return model
+	}
+	return OtherModels
 }
 
 func (mc *ModelCollector) RecordModelError(model string, endpoint *domain.Endpoint, errorType string) {
 	if !mc.config.EnableDetailedStats || model == "" || endpoint == nil {
 		return
 	}
+	model = mc.trackedName(model)
 
 	endpointMap, _ := mc.modelEndpoints.LoadOrStore(model, xsync.NewMap[string, *modelEndpointData]())
 	if data, ok := endpointMap.Load(endpoint.Name); ok {
@@ -170,6 +226,15 @@ func (mc *ModelCollector) getOrInitModel(model string, now int64) *modelData {
 			routingHits:        xsync.NewCounter(),
 			routingMisses:      xsync.NewCounter(),
 			routingFallbacks:   xsync.NewCounter(),
+			abortedRequests:    xsync.NewCounter(),
+			tokenRequests:      xsync.NewCounter(),
+			inputTokens:        xsync.NewCounter(),
+			outputTokens:       xsync.NewCounter(),
+			cachedTokens:       xsync.NewCounter(),
+			ttftRequests:       xsync.NewCounter(),
+			totalTTFT:          xsync.NewCounter(),
+			speedTokens:        xsync.NewCounter(),
+			speedMicros:        xsync.NewCounter(),
 		}, false
 	})
 	return data
@@ -201,11 +266,11 @@ func (mc *ModelCollector) updateModelEndpointStats(model string, endpoint *domai
 	})
 
 	data.requestCount.Inc()
-	data.totalLatency.Add(latencyMs)
 	data.lastUsed.Store(now)
 
 	if status == StatusSuccess {
 		data.successCount.Inc()
+		data.totalLatency.Add(latencyMs)
 		data.consecutiveErrors.Store(0)
 	} else {
 		data.consecutiveErrors.Add(1)
@@ -221,6 +286,17 @@ func (mc *ModelCollector) calculateModelStats(data *modelData) ports.ModelStats 
 	var avgLatency int64
 	if successful > 0 {
 		avgLatency = totalLatency / successful
+	}
+
+	ttftRequests := data.ttftRequests.Value()
+	var avgTTFT int64
+	if ttftRequests > 0 {
+		avgTTFT = data.totalTTFT.Value() / ttftRequests
+	}
+
+	var tokensPerSecond float64
+	if micros := data.speedMicros.Value(); micros > 0 {
+		tokensPerSecond = float64(data.speedTokens.Value()) * 1e6 / float64(micros)
 	}
 
 	// Calculate percentiles
@@ -239,6 +315,14 @@ func (mc *ModelCollector) calculateModelStats(data *modelData) ports.ModelStats 
 		RoutingHits:        data.routingHits.Value(),
 		RoutingMisses:      data.routingMisses.Value(),
 		RoutingFallbacks:   data.routingFallbacks.Value(),
+		AbortedRequests:    data.abortedRequests.Value(),
+		TokenRequests:      data.tokenRequests.Value(),
+		InputTokens:        data.inputTokens.Value(),
+		OutputTokens:       data.outputTokens.Value(),
+		CachedTokens:       data.cachedTokens.Value(),
+		TTFTRequests:       ttftRequests,
+		AverageTTFT:        avgTTFT,
+		TokensPerSecond:    tokensPerSecond,
 	}
 }
 
@@ -278,74 +362,5 @@ func (mc *ModelCollector) calculateEndpointModelStats(data *modelEndpointData) p
 		AverageLatency:    avgLatency,
 		LastUsed:          time.Unix(0, data.lastUsed.Load()),
 		ConsecutiveErrors: int(data.consecutiveErrors.Load()),
-	}
-}
-
-func (mc *ModelCollector) tryCleanup(now int64) {
-	lastCleanup := atomic.LoadInt64(&mc.lastCleanup)
-	cleanupInterval := mc.config.ModelCleanupInterval.Nanoseconds()
-	if now-lastCleanup < cleanupInterval {
-		return
-	}
-
-	mc.cleanupMu.Lock()
-	defer mc.cleanupMu.Unlock()
-
-	// Double-check after acquiring lock
-	if now-atomic.LoadInt64(&mc.lastCleanup) < cleanupInterval {
-		return
-	}
-
-	mc.cleanupOldData(now)
-	atomic.StoreInt64(&mc.lastCleanup, now)
-}
-
-func (mc *ModelCollector) cleanupOldData(now int64) {
-	modelCutoff := now - mc.config.ModelStatsTTL.Nanoseconds()
-
-	// Clean up old models
-	var modelsToDelete []string
-	mc.models.Range(func(name string, data *modelData) bool {
-		if atomic.LoadInt64(&data.lastRequested) < modelCutoff {
-			modelsToDelete = append(modelsToDelete, name)
-		}
-		return true
-	})
-
-	for _, name := range modelsToDelete {
-		mc.models.Delete(name)
-		mc.modelEndpoints.Delete(name)
-	}
-
-	// Keep only top N models if we exceed the limit
-	if mc.models.Size() > mc.config.MaxTrackedModels {
-		mc.pruneExcessModels()
-	}
-}
-
-func (mc *ModelCollector) pruneExcessModels() {
-	type modelActivity struct {
-		name          string
-		lastRequested int64
-	}
-
-	var models []modelActivity
-	mc.models.Range(func(name string, data *modelData) bool {
-		models = append(models, modelActivity{
-			name:          name,
-			lastRequested: atomic.LoadInt64(&data.lastRequested),
-		})
-		return true
-	})
-
-	// Sort by last requested time, newest first
-	slices.SortFunc(models, func(a, b modelActivity) int {
-		return cmp.Compare(b.lastRequested, a.lastRequested)
-	})
-
-	// Delete the oldest models
-	for i := mc.config.MaxTrackedModels; i < len(models); i++ {
-		mc.models.Delete(models[i].name)
-		mc.modelEndpoints.Delete(models[i].name)
 	}
 }

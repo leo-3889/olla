@@ -504,6 +504,17 @@ curl -X GET "http://localhost:40114/internal/stats/models?include_endpoints=true
 
 Query parameters: `include_endpoints=true` adds per-endpoint breakdown per model; `include_summary=true` adds aggregated endpoint summaries.
 
+Every figure counts from `since`, the time Olla started, and resets on restart. Models are never dropped while Olla runs; past 500 distinct names, new ones are counted together as `(other)`. Rows use the model name sent to the backend, not the alias. A request that fails over counts once per attempt.
+
+| Field | Description |
+|-------|-------------|
+| `total_requests` | Completed requests: `successful_requests` + `failed_requests` |
+| `aborted_requests` | Requests the client hung up on, not in `total_requests` |
+| `avg_latency_ms`, `p95_latency_ms` | Successful requests only; absent if there are none |
+| `avg_ttft_ms` | Wait for the first streamed data; absent if nothing was streamed |
+| `input_tokens`, `output_tokens`, `cached_tokens` | Totals over `token_requests`, the requests whose response reported usage; absent if none did. `input_tokens` includes `cached_tokens` |
+| `tokens_per_second` | Output tokens over generation time; absent if unknown |
+
 ---
 
 ## GET /internal/process

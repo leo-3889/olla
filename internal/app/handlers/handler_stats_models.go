@@ -25,27 +25,46 @@ func safeInt64ToUint64(n int64) uint64 {
 }
 
 type ModelStatsResponse struct {
-	Timestamp time.Time                     `json:"timestamp"`
+	Timestamp time.Time `json:"timestamp"`
+	// Since is when Olla started: every figure here counts from then.
+	Since     time.Time                     `json:"since"`
 	Endpoints map[string]EndpointModelStats `json:"endpoints"`
 	Models    []ModelStats                  `json:"models"`
 	Summary   ModelStatsSummary             `json:"summary"`
 }
 
 type ModelStats struct {
-	EndpointBreakdown  map[string]EndpointModelStats `json:"endpoint_breakdown,omitempty"`
-	Name               string                        `json:"name"`
-	SuccessRate        string                        `json:"success_rate"`
-	TotalTraffic       string                        `json:"total_traffic"`
-	AverageLatency     string                        `json:"average_latency"`
-	P95Latency         string                        `json:"p95_latency"`
-	P99Latency         string                        `json:"p99_latency"`
-	LastRequested      string                        `json:"last_requested"`
-	TotalRequests      int64                         `json:"total_requests"`
-	SuccessfulRequests int64                         `json:"successful_requests"`
-	FailedRequests     int64                         `json:"failed_requests"`
-	RoutingHits        int64                         `json:"routing_hits"`
-	RoutingMisses      int64                         `json:"routing_misses"`
-	RoutingFallbacks   int64                         `json:"routing_fallbacks"`
+	LastRequestedAt   time.Time                     `json:"last_requested_at"`
+	EndpointBreakdown map[string]EndpointModelStats `json:"endpoint_breakdown,omitempty"`
+
+	// Numeric forms for clients that sort or compute. A nil pointer (field
+	// absent) means unknown, which is not the same as zero.
+	AvgLatencyMs    *int64   `json:"avg_latency_ms,omitempty"`
+	P95LatencyMs    *int64   `json:"p95_latency_ms,omitempty"`
+	AvgTTFTMs       *int64   `json:"avg_ttft_ms,omitempty"`
+	TokensPerSecond *float64 `json:"tokens_per_second,omitempty"`
+	InputTokens     *int64   `json:"input_tokens,omitempty"` // includes cached_tokens
+	OutputTokens    *int64   `json:"output_tokens,omitempty"`
+	CachedTokens    *int64   `json:"cached_tokens,omitempty"`
+
+	Name               string `json:"name"`
+	SuccessRate        string `json:"success_rate"`
+	TotalTraffic       string `json:"total_traffic"`
+	AverageLatency     string `json:"average_latency"`
+	P95Latency         string `json:"p95_latency"`
+	P99Latency         string `json:"p99_latency"`
+	LastRequested      string `json:"last_requested"`
+	TotalRequests      int64  `json:"total_requests"`
+	SuccessfulRequests int64  `json:"successful_requests"`
+	FailedRequests     int64  `json:"failed_requests"`
+	RoutingHits        int64  `json:"routing_hits"`
+	RoutingMisses      int64  `json:"routing_misses"`
+	RoutingFallbacks   int64  `json:"routing_fallbacks"`
+
+	// Requests the client hung up on; not part of total_requests.
+	AbortedRequests int64 `json:"aborted_requests"`
+	// How many requests the token fields cover.
+	TokenRequests int64 `json:"token_requests"`
 }
 
 type EndpointModelStats struct {
@@ -97,6 +116,7 @@ func (a *Application) modelStatsHandler(w http.ResponseWriter, r *http.Request) 
 
 	response := ModelStatsResponse{
 		Timestamp: time.Now(),
+		Since:     a.StartTime,
 		Models:    models,
 		Endpoints: endpoints,
 		Summary:   summary,
@@ -163,7 +183,7 @@ func (a *Application) convertModelStats(name string, stats ports.ModelStats,
 		endpointBreakdown = a.buildEndpointBreakdown(name, modelEndpointStats)
 	}
 
-	return ModelStats{
+	model := ModelStats{
 		Name:               name,
 		TotalRequests:      stats.TotalRequests,
 		SuccessfulRequests: stats.SuccessfulRequests,
@@ -178,7 +198,26 @@ func (a *Application) convertModelStats(name string, stats ports.ModelStats,
 		RoutingMisses:      stats.RoutingMisses,
 		RoutingFallbacks:   stats.RoutingFallbacks,
 		EndpointBreakdown:  endpointBreakdown,
+		LastRequestedAt:    stats.LastRequested,
+		AbortedRequests:    stats.AbortedRequests,
+		TokenRequests:      stats.TokenRequests,
 	}
+	if stats.SuccessfulRequests > 0 {
+		model.AvgLatencyMs = &stats.AverageLatency
+		model.P95LatencyMs = &stats.P95Latency
+	}
+	if stats.TTFTRequests > 0 {
+		model.AvgTTFTMs = &stats.AverageTTFT
+	}
+	if stats.TokensPerSecond > 0 {
+		model.TokensPerSecond = &stats.TokensPerSecond
+	}
+	if stats.TokenRequests > 0 {
+		model.InputTokens = &stats.InputTokens
+		model.OutputTokens = &stats.OutputTokens
+		model.CachedTokens = &stats.CachedTokens
+	}
+	return model
 }
 
 func (a *Application) buildEndpointBreakdown(modelName string,

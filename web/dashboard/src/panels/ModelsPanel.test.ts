@@ -5,10 +5,9 @@ import { stableId } from '../lib/dom-id';
 import ModelsPanel from './ModelsPanel.svelte';
 
 // Coverage: the Models panel was trimmed to discovery-only columns
-// (name, params, quant, size, endpoints, last seen). Per-model traffic
-// columns and the per_endpoint tooltip lookup were removed because nothing
-// on the proxy path populates those figures and per_endpoint has no prior
-// art. These tests pin the trim so a future revert is caught.
+// (name, params, quant, size, endpoints, last seen). Per-model traffic has
+// its own table (ModelUsage.test.ts) and per_endpoint has no prior art.
+// These tests pin the trim so a future revert is caught.
 
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {

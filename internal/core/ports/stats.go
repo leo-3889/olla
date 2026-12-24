@@ -73,6 +73,44 @@ type ModelStats struct {
 	RoutingHits      int64 `json:"routing_hits"`      // Found on first endpoint
 	RoutingMisses    int64 `json:"routing_misses"`    // Had to retry other endpoints
 	RoutingFallbacks int64 `json:"routing_fallbacks"` // Used fallback model
+
+	// AbortedRequests counts requests the client hung up on. They are not in
+	// TotalRequests: they say nothing about whether the backend succeeded.
+	AbortedRequests int64 `json:"aborted_requests"`
+
+	// Token totals cover TokenRequests requests only: the ones whose response
+	// reported usage. Fewer than SuccessfulRequests means the totals are partial.
+	TokenRequests int64 `json:"token_requests"`
+	InputTokens   int64 `json:"input_tokens"` // includes CachedTokens
+	OutputTokens  int64 `json:"output_tokens"`
+	CachedTokens  int64 `json:"cached_tokens"`
+
+	// Average wait for the first streamed data, over TTFTRequests requests.
+	TTFTRequests int64 `json:"ttft_requests"`
+	AverageTTFT  int64 `json:"avg_ttft_ms"`
+
+	// Output tokens over generation time, summed before dividing so long
+	// answers weigh more than short ones. 0 means unknown.
+	TokensPerSecond float64 `json:"tokens_per_second"`
+}
+
+// ModelUsage is what one successful response reported about itself. Zero
+// GenerationMs or TTFTMs means unknown; token counts count only if HasTokens.
+type ModelUsage struct {
+	InputTokens  int64 // includes CachedTokens
+	OutputTokens int64
+	CachedTokens int64
+	GenerationMs float64
+	TTFTMs       int64
+	HasTokens    bool
+}
+
+// ModelUsageRecorder is an optional extension of StatsCollector for per-model
+// detail that is only known once a response has ended. It supplements
+// RecordModelRequest and never counts a completed request itself.
+type ModelUsageRecorder interface {
+	RecordModelAbort(model string)
+	RecordModelUsage(model string, usage ModelUsage)
 }
 
 // EndpointModelStats tracks how well a specific model performs on a specific endpoint

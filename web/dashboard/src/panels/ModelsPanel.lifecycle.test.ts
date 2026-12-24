@@ -38,6 +38,17 @@ describe('ModelsPanel polling lifecycle', () => {
     expect(pollScheduler.isActive('models')).toBe(false);
   });
 
+  it('runs the usage job only while mounted', () => {
+    component = mount(ModelsPanel, { target: document.body });
+    flushSync();
+    expect(pollScheduler.isActive('model-usage')).toBe(true);
+
+    unmount(component);
+    component = undefined;
+    flushSync();
+    expect(pollScheduler.isActive('model-usage')).toBe(false);
+  });
+
   it('does not activate the endpoints job (disjoint store)', () => {
     component = mount(ModelsPanel, { target: document.body });
     flushSync();

@@ -142,6 +142,7 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 		return s.handleRoundTripError(ctx, cb, attempt, endpoint, resolvedModel, stats, cfg, rlog, err)
 	}
 	defer resp.Body.Close()
+	tap := core.TapResponse(resp)
 
 	// Record success with circuit breaker. Skip when the status gate is
 	// holding a refusal (the retry loop may rotate this response — booking
@@ -188,6 +189,7 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
 		if core.IsClientAbort(ctx, streamErr) {
 			rlog.Debug("client aborted during streaming", "error", streamErr)
+			s.RecordModelAbort(resolvedModel)
 			return common.MakeUserFriendlyError(streamErr, time.Since(stats.StartTime), "streaming", cfg.GetResponseTimeout())
 		}
 		rlog.Error("streaming failed", "error", streamErr)
@@ -201,10 +203,21 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	// response and rotates, so booking a success (proxy stats + model stats) or
 	// publishing the success event here would overstate the endpoint's health.
 	duration := time.Since(stats.StartTime)
+	completed := false
 	if resp.StatusCode >= http.StatusInternalServerError {
 		s.RecordUpstreamError(ctx, endpoint, resolvedModel, resp.StatusCode, duration, int64(bytesWritten))
 	} else if !held {
-		s.RecordSuccess(endpoint, resolvedModel, duration.Milliseconds(), int64(bytesWritten))
+		// A client that hung up mid-stream ends here with context.Canceled. The
+		// backend did its part, so the endpoint books a success as before, but
+		// the model's own figures count the request as aborted: its latency and
+		// tokens describe an answer nobody received in full.
+		if core.IsClientAbort(ctx, streamErr) {
+			s.RecordSuccess(endpoint, "", duration.Milliseconds(), int64(bytesWritten))
+			s.RecordModelAbort(resolvedModel)
+		} else {
+			s.RecordSuccess(endpoint, resolvedModel, duration.Milliseconds(), int64(bytesWritten))
+			completed = true
+		}
 	}
 
 	if !held {
@@ -229,6 +242,9 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 
 	// Extract metrics from response if available
 	core.ExtractProviderMetrics(ctx, s.MetricsExtractor, lastChunk, endpoint, stats, rlog, "Olla")
+	if completed {
+		s.RecordModelCompletion(resolvedModel, tap, stats)
+	}
 
 	// Log detailed completion metrics at Debug level
 	logFields := []any{
@@ -277,6 +293,7 @@ func (s *Service) handleRoundTripError(ctx context.Context, cb *circuitBreaker, 
 			cb.Abandon(attempt)
 		}
 		rlog.Debug("client aborted before first byte", "error", err)
+		s.RecordModelAbort(resolvedModel)
 		return common.MakeUserFriendlyError(err, time.Since(stats.StartTime), "backend", cfg.GetResponseTimeout())
 	}
 	if cb != nil {

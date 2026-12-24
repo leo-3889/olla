@@ -348,6 +348,43 @@ export interface EndpointStatusResponse {
   routable_count: number;
 }
 
+// --- handler_stats_models.go -----------------------------------------
+
+export interface ModelEndpointUsage {
+  endpoint_name: string;
+  request_count: number;
+  success_rate: number;
+  average_latency: string;
+}
+
+/** One model's figures since Olla started. An absent optional field means
+ *  unknown, never zero. */
+export interface ModelUsage {
+  name: string;
+  /** successful + failed; aborted_requests is counted apart */
+  total_requests: number;
+  successful_requests: number;
+  failed_requests: number;
+  aborted_requests: number;
+  last_requested_at: string;
+  avg_latency_ms?: number;
+  p95_latency_ms?: number;
+  avg_ttft_ms?: number;
+  tokens_per_second?: number;
+  /** requests the token fields cover */
+  token_requests: number;
+  /** includes cached_tokens */
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  endpoint_breakdown?: Record<string, ModelEndpointUsage>;
+}
+
+export interface ModelUsageResponse {
+  since: string;
+  models: ModelUsage[];
+}
+
 // --- handler_status_models.go ----------------------------------------
 
 export interface ModelSummary {
