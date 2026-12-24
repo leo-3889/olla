@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -78,6 +79,21 @@ func NewBaseProxyComponents(
 // IncrementRequests increments the total request counter
 func (b *BaseProxyComponents) IncrementRequests() {
 	atomic.AddInt64(&b.Stats.TotalRequests, 1)
+}
+
+// IsRefusalHeld reports whether w is a gate currently holding a refusal.
+// Proxy engines call this to skip cb.RecordSuccess and RecordSuccess for
+// attempts whose response the gate will rotate away: booking a success for a
+// refusal that is about to be discarded would mask the signal the circuit
+// breaker and the model-level stats depend on. The assertion is structural on
+// purpose - statusGateWriter is the only implementation and lives in this
+// package, so a named interface plus an exported accessor is ceremony.
+func IsRefusalHeld(w interface{ Header() http.Header }) bool {
+	if d, ok := w.(interface{ deferred() (int, bool) }); ok {
+		_, held := d.deferred()
+		return held
+	}
+	return false
 }
 
 // RecordSuccess records a successful request. modelName is the resolved

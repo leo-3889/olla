@@ -36,6 +36,11 @@ type Configuration struct {
 	ProxyPrefix string
 	Profile     string
 
+	// RetryOnStatus carries proxy.retry_on_status to the shared retry handler:
+	// backend status codes (4xx/5xx) that rotate the request to the next
+	// endpoint before the first byte reaches the client. Empty = off.
+	RetryOnStatus []int
+
 	ConnectionTimeout     time.Duration
 	ConnectionKeepAlive   time.Duration
 	ResponseTimeout       time.Duration
@@ -49,6 +54,12 @@ type Configuration struct {
 	IdleConnTimeout time.Duration
 	MaxIdleConns    int
 	MaxConnsPerHost int
+}
+
+// GetRetryOnStatus returns the backend status codes that trigger endpoint
+// failover (proxy.retry_on_status). Empty/nil = feature off.
+func (c *Configuration) GetRetryOnStatus() []int {
+	return c.RetryOnStatus
 }
 
 func (c *Configuration) GetProxyProfile() string {
