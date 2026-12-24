@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,18 +110,38 @@ func (t *Translator) TransformRequest(ctx context.Context, r *http.Request) (*tr
 func (t *Translator) convertMessages(anthropicMessages []AnthropicMessage, systemPrompt any) ([]map[string]any, error) {
 	openaiMessages := make([]map[string]any, 0, len(anthropicMessages)+1)
 
-	// openai wants system as first message, can be string or content blocks
+	// openai wants system as first message, can be string or content blocks.
+	//
+	// Claude Code also emits system-reminder turns as role:"system" entries
+	// *inside* messages: block content on the first request, string content when
+	// the same turn is replayed on later ones. Emitting those in place puts a
+	// system message at index > 0, which chat templates reject ("System message
+	// must be at the beginning"), so fold them into the leading system message.
+	systemParts := make([]string, 0, len(anthropicMessages)+1)
 	if systemPrompt != nil {
-		systemContent := t.convertSystemPrompt(systemPrompt)
-		if systemContent != nil {
-			openaiMessages = append(openaiMessages, map[string]any{
-				"role":    "system",
-				"content": systemContent,
-			})
+		if s, ok := t.convertSystemPrompt(systemPrompt).(string); ok && s != "" {
+			systemParts = append(systemParts, s)
 		}
+	}
+	for _, msg := range anthropicMessages {
+		if msg.Role != "system" {
+			continue
+		}
+		if s, ok := t.convertSystemPrompt(msg.Content).(string); ok && s != "" {
+			systemParts = append(systemParts, s)
+		}
+	}
+	if len(systemParts) > 0 {
+		openaiMessages = append(openaiMessages, map[string]any{
+			"role":    "system",
+			"content": strings.Join(systemParts, "\n\n"),
+		})
 	}
 
 	for _, msg := range anthropicMessages {
+		if msg.Role == "system" {
+			continue // already hoisted into the leading system message
+		}
 		converted, err := t.convertSingleMessage(msg)
 		if err != nil {
 			return nil, err
@@ -134,6 +155,12 @@ func (t *Translator) convertMessages(anthropicMessages []AnthropicMessage, syste
 // convert single message, might produce multiple openai messages (eg user + tool results)
 func (t *Translator) convertSingleMessage(msg AnthropicMessage) ([]map[string]any, error) {
 	result := make([]map[string]any, 0, 2)
+
+	// only user/assistant reach the wire; the string fast-path below copies
+	// msg.Role verbatim, so any other role would land at the wrong index.
+	if msg.Role != "user" && msg.Role != "assistant" {
+		return result, nil
+	}
 
 	if contentStr, ok := msg.Content.(string); ok {
 		if contentStr != "" {
@@ -158,14 +185,17 @@ func (t *Translator) convertSingleMessage(msg AnthropicMessage) ([]map[string]an
 	// user msgs can have text + tool results, assistant msgs have text + tool uses
 	switch msg.Role {
 	case "user":
-		userMsg, toolMsgs := t.convertUserMessage(contentBlocks)
+		userMsg, toolMsgs, err := t.convertUserMessage(contentBlocks)
+		if err != nil {
+			return nil, err
+		}
 		// tool messages must immediately follow the assistant tool_calls message;
 		// OpenAI-compatible backends reject any other role between them.
 		result = append(result, toolMsgs...)
 		if userMsg != nil {
 			result = append(result, userMsg)
 		}
-	case roleAssistant:
+	case "assistant":
 		assistantMsg := t.convertAssistantMessage(contentBlocks)
 		if assistantMsg != nil {
 			result = append(result, assistantMsg)
@@ -176,9 +206,15 @@ func (t *Translator) convertSingleMessage(msg AnthropicMessage) ([]map[string]an
 }
 
 // split user message into text + tool results (openai needs tool results as separate messages)
-func (t *Translator) convertUserMessage(blocks []any) (map[string]any, []map[string]any) {
+func (t *Translator) convertUserMessage(blocks []any) (map[string]any, []map[string]any, error) {
 	var textParts []string
 	var toolResults []map[string]any
+	// parts keeps document order for the multimodal wire format. It is only
+	// used when the message carries an image: a text-only user message keeps
+	// the joined-string content byte-for-byte, so the overwhelmingly common
+	// path is untouched.
+	var parts []map[string]any
+	hasImage := false
 
 	for _, block := range blocks {
 		blockMap, ok := block.(map[string]any)
@@ -191,6 +227,7 @@ func (t *Translator) convertUserMessage(blocks []any) (map[string]any, []map[str
 		case contentTypeText:
 			if text, ok := blockMap["text"].(string); ok && text != "" {
 				textParts = append(textParts, text)
+				parts = append(parts, map[string]any{"type": contentTypeText, "text": text})
 			}
 		case contentTypeToolResult:
 			// map tool_use_id to tool_call_id
@@ -221,26 +258,67 @@ func (t *Translator) convertUserMessage(blocks []any) (map[string]any, []map[str
 				"content":      content,
 			})
 		case contentTypeImage:
-			// TODO: image support later
-			t.logger.Debug("Image content not yet supported in Phase 1")
+			part, err := imagePart(blockMap)
+			if err != nil {
+				return nil, nil, err
+			}
+			hasImage = true
+			parts = append(parts, part)
 		}
 	}
 
 	var userMsg map[string]any
-	if len(textParts) > 0 {
+	switch {
+	case hasImage && len(parts) > 0:
+		// Multimodal: the OpenAI chat format wants the parts array; text
+		// blocks ride in document order next to their images.
+		userMsg = map[string]any{
+			"role":    "user",
+			"content": parts,
+		}
+	case len(textParts) > 0:
 		userMsg = map[string]any{
 			"role":    "user",
 			"content": strings.Join(textParts, ""),
 		}
 	}
 
-	return userMsg, toolResults
+	return userMsg, toolResults, nil
+}
+
+// imagePart maps an Anthropic image block to its OpenAI chat-format twin.
+// base64 sources travel as data URLs. source.type=url is rejected, not
+// rewritten: fetching a client-supplied URL from the gateway would turn it
+// into an SSRF primitive, and shipping the raw URL to the backend hands the
+// fetch to an engine whose egress the operator never chose. A client that
+// means the model to see the image sends base64 (the Anthropic SDKs'
+// default for local files).
+func imagePart(block map[string]any) (map[string]any, error) {
+	source, _ := block["source"].(map[string]any)
+	if source == nil {
+		return nil, errors.New("invalid content type: image block without source")
+	}
+	sourceType, _ := source["type"].(string)
+	if sourceType != "base64" {
+		return nil, &translator.UnsupportedContentError{
+			Detail: fmt.Sprintf("image source.type=%q; the Anthropic translator carries base64 images only (url sources are not fetched server-side)", sourceType),
+		}
+	}
+	mediaType, _ := source["media_type"].(string)
+	data, _ := source["data"].(string)
+	if mediaType == "" || data == "" {
+		return nil, errors.New("invalid content type: base64 image block missing media_type or data")
+	}
+	return map[string]any{
+		"type":      "image_url",
+		"image_url": map[string]any{"url": "data:" + mediaType + ";base64," + data},
+	}, nil
 }
 
 // combine text + tool uses into single openai message
 func (t *Translator) convertAssistantMessage(blocks []any) map[string]any {
 	msg := map[string]any{
-		"role": roleAssistant,
+		"role": "assistant",
 	}
 
 	var textContent string
@@ -316,7 +394,7 @@ func (t *Translator) convertSystemPrompt(systemPrompt any) any {
 	// use the iterator to extract text from all content blocks
 	var textParts []string
 
-	// iterator handles all type conversions (string, []ContentBlock, *[]ContentBlock, []interface{})
+	// iterator handles all type conversions (string, []ContentBlock, *[]ContentBlock, []any)
 	_ = t.forEachSystemContentBlock(systemPrompt, func(block ContentBlock) error {
 		if block.Type == contentTypeText && block.Text != "" {
 			textParts = append(textParts, block.Text)

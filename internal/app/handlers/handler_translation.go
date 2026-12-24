@@ -494,6 +494,8 @@ func translatorBodyLimit(trans translator.RequestTranslator) int64 {
 }
 
 // generic handler for any translator (eg anthropic to openai and back)
+//
+//nolint:gocognit // one handler for every translator; the branches are the protocol differences
 func (a *Application) translationHandler(trans translator.RequestTranslator) http.HandlerFunc {
 	// Resolve body size limit once at registration time, not per-request.
 	maxBodySize := translatorBodyLimit(trans)
@@ -635,7 +637,15 @@ func (a *Application) translationHandler(trans translator.RequestTranslator) htt
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		transformedReq, err := trans.TransformRequest(ctx, r)
 		if err != nil {
-			a.writeTranslatorError(w, trans, pr, err, http.StatusBadRequest)
+			// A translator's "cannot express this content" is a 415, not a
+			// 400: the body parsed fine, the format cannot carry it. The
+			// Anthropic image path used to answer 200 with the images
+			// silently dropped - an explicit refusal is the honest answer.
+			status := http.StatusBadRequest
+			if _, ok := errors.AsType[*translator.UnsupportedContentError](err); ok {
+				status = http.StatusUnsupportedMediaType
+			}
+			a.writeTranslatorError(w, trans, pr, err, status)
 			a.recordTranslatorMetrics(trans, pr, mode, fallbackReason)
 			return
 		}
