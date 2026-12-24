@@ -25,6 +25,7 @@ const (
 	DefaultProxyProfile      = constants.ConfigurationProxyProfileAuto
 	DefaultProxyEngine       = "olla"
 	DefaultLoadBalancer      = "least-connections"
+	DefaultBusyQueueDepth    = 8
 	DefaultModelRegistryType = "memory"
 	DefaultDiscoveryType     = "static"
 )
@@ -38,6 +39,17 @@ var DefaultLocalNetworkTrustedCIDRs = []string{
 
 func DefaultConfig() *Config {
 	return &Config{
+		// host is the default so a no-config startup reproduces the historical
+		// endpoint-fleet status computation. The 90/95 success-rate thresholds
+		// match the previous hard-coded values, so the default verdict is
+		// byte-for-byte unchanged.
+		Health: HealthConfig{
+			Mode: "host",
+			SuccessRate: SuccessRateThresholds{
+				CriticalBelow: 90,
+				DegradedBelow: 95,
+			},
+		},
 		Server: ServerConfig{
 			Host:            DefaultHost,
 			Port:            DefaultPort,
@@ -74,7 +86,11 @@ func DefaultConfig() *Config {
 		Proxy: ProxyConfig{
 			Engine:       DefaultProxyEngine,
 			LoadBalancer: DefaultLoadBalancer,
-			Profile:      DefaultProxyProfile,
+			// Busy grading on by default at 8 admitted requests (operator
+			// default 2026-11-02; was 0/off). Inert unless the endpoint
+			// actually reports the queue signal. 0 = off, per-endpoint
+			// busy_queue_depth overrides.
+			Profile: DefaultProxyProfile,
 			// StreamBufferSize is deliberately left at zero here: each proxy
 			// engine defaults it differently (Olla 64KiB, Sherpa 8KiB) via its
 			// own zero-check further down the chain. Hardcoding a value here
@@ -85,13 +101,39 @@ func DefaultConfig() *Config {
 			// Zero, not the old 3 and 500ms: both are deprecated and unused, and a
 			// non-zero default would make "operator set it" undetectable for the
 			// startup warning.
-			Retry: RetryConfig{Enabled: true, NonIdempotent: true},
+			Retry:          RetryConfig{Enabled: true, NonIdempotent: true},
+			BusyQueueDepth: DefaultBusyQueueDepth,
+			// Empty = backend status codes pass through to the client
+			// untouched. Set e.g. [429, 503] to rotate endpoints on
+			// refusals before the first byte is written.
+			RetryOnStatus: []int{},
 			StickySessions: StickySessionConfig{
-				Enabled:         false,
-				IdleTTLSeconds:  600,
-				MaxSessions:     10000,
-				KeySources:      []string{"session_header", "prefix_hash", "auth_header"},
+				Enabled:        false,
+				IdleTTLSeconds: 600,
+				MaxSessions:    10000,
+				// first_user_message is listed ahead of prefix_hash on purpose.
+				// prefix_hash keys the shared system prompt, so one agent's whole
+				// fleet of conversations collapses onto the node that answered its
+				// first request; the first user turn keys one conversation, which is
+				// the unit KV affinity is worth having. prefix_hash stays in the
+				// cascade as the fallback for bodies with no user turn.
+				KeySources:      []string{"session_header", "first_user_message", "prefix_hash", "auth_header"},
 				PrefixHashBytes: 512,
+				KeyScanBytes:    65536,
+			},
+
+			// Off by default: no probe round is ever issued, so a default run is
+			// byte-identical to a build without least-load dispatch. The budgets
+			// below are sized against the live-fleet measurement of 2026-11-03
+			// (radiance /health answers in ~1.0 ms with 63 B, ~1.1-2.2 ms while 4
+			// generations were mid-flight), so Timeout is ~250x the observed cost
+			// and only pays out on a wedged engine.
+			LoadProbe: LoadProbeConfig{
+				Enabled:      false,
+				Timeout:      250 * time.Millisecond,
+				FanOutBudget: 400 * time.Millisecond,
+				HealthPath:   "/health",
+				ActiveField:  "in_flight",
 			},
 		},
 		Discovery: DiscoveryConfig{
@@ -157,8 +199,8 @@ func DefaultConfig() *Config {
 				// curl installer) serving on 0.0.0.0 must not 403 its own default.
 				AllowedHosts: []string{"localhost"},
 			},
-			// Inert for now: the GateInternalAPI wrapping is not implemented yet.
-			// The field ships now so a later change needs no config migration.
+			// Off by default: enabling opts /internal/* + /version into the
+			// dashboard AccessPolicy (see DashboardConfig.GateInternalAPI).
 			GateInternalAPI: false,
 		},
 		Translators: TranslatorsConfig{
@@ -219,8 +261,39 @@ func (c *Config) Validate() error {
 		log.Printf("WARNING: server.rate_limits.burst_size is 0 — all requests will be throttled immediately")
 	}
 
+	// Endpoints that opt into runtime metrics but resolve to no sampleable
+	// kind (generic type, no pinned kind) are tracked but never sampled. Warn
+	// at startup instead of letting the dashboard show unexplained dashes.
+	for _, w := range c.RuntimeKindWarnings() {
+		log.Printf("WARNING: %s", w)
+	}
+
 	if err := c.Translators.Validate(); err != nil {
 		return fmt.Errorf("translators config invalid: %w", err)
+	}
+
+	if err := c.Health.Validate(); err != nil {
+		return fmt.Errorf("health config invalid: %w", err)
+	}
+
+	if c.Proxy.BusyQueueDepth < 0 {
+		return errors.New("proxy.busy_queue_depth must be >= 0 (0 disables load-aware Busy steering)")
+	}
+
+	if err := c.Proxy.StickySessions.Validate(); err != nil {
+		return fmt.Errorf("proxy.sticky_sessions config invalid: %w", err)
+	}
+
+	if err := c.Proxy.Validate(); err != nil {
+		return fmt.Errorf("proxy config invalid: %w", err)
+	}
+
+	if err := c.ValidateModelCapabilities(); err != nil {
+		return fmt.Errorf("model_capabilities config invalid: %w", err)
+	}
+
+	if err := c.MetricsSource.Validate(); err != nil {
+		return fmt.Errorf("metrics_source config invalid: %w", err)
 	}
 
 	if err := c.Server.Cors.Validate(); err != nil {
@@ -415,6 +488,37 @@ func applyEnvOverrides(config *Config) {
 	}
 	if val := os.Getenv("OLLA_PROXY_LOAD_BALANCER"); val != "" {
 		config.Proxy.LoadBalancer = val
+	}
+	// Least-load family (fork): balancer choice above, plus the assignment-time
+	// probe and the Busy-label threshold. Same explicit-mapping house style as
+	// every other knob: parseable values are validated by the same Validate()
+	// as YAML, while unparseable duration/int values are silently ignored,
+	// exactly like every existing OLLA_* duration/int knob.
+	if val := os.Getenv("OLLA_PROXY_BUSY_QUEUE_DEPTH"); val != "" {
+		if depth, err := strconv.Atoi(val); err == nil {
+			config.Proxy.BusyQueueDepth = depth
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_ENABLED"); val != "" {
+		if enabled, err := strconv.ParseBool(val); err == nil {
+			config.Proxy.LoadProbe.Enabled = enabled
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_TIMEOUT"); val != "" {
+		if duration, err := time.ParseDuration(val); err == nil {
+			config.Proxy.LoadProbe.Timeout = duration
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_FAN_OUT_BUDGET"); val != "" {
+		if duration, err := time.ParseDuration(val); err == nil {
+			config.Proxy.LoadProbe.FanOutBudget = duration
+		}
+	}
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_HEALTH_PATH"); val != "" {
+		config.Proxy.LoadProbe.HealthPath = val
+	}
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_ACTIVE_FIELD"); val != "" {
+		config.Proxy.LoadProbe.ActiveField = val
 	}
 	if val := os.Getenv("OLLA_PROXY_PROFILE"); val != "" {
 		config.Proxy.Profile = val

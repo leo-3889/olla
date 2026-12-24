@@ -28,13 +28,26 @@ type Config struct {
 	//       - gpt-oss:120b
 	//       - gpt-oss-120b-MLX
 	//       - gguf_gpt_oss_120b.gguf
-	ModelAliases  map[string][]string `yaml:"model_aliases,omitempty"`
-	Logging       LoggingConfig       `yaml:"logging"`
-	Filename      string              `yaml:"-"`
-	UnknownKeys   []UnknownKey        `yaml:"-"` // keys in the file that nothing reads
-	Dashboard     DashboardConfig     `yaml:"dashboard"`
+	ModelAliases map[string][]string `yaml:"model_aliases,omitempty"`
+
+	// ModelCapabilities declares capabilities for specific model ids -
+	// operator truth for engines that advertise nothing (halogen-flash-server
+	// exposes vision only in /health). Applied at discovery to EXACTLY
+	// MATCHING, CURRENTLY LIVE models: an id for an absent model is inert
+	// until that model is resident, and nothing is ever stamped on a model
+	// that is not in the endpoint's live list.
+	// Valid names: vision, audio-transcription, audio-speech.
+	ModelCapabilities map[string][]string `yaml:"model_capabilities,omitempty"`
+	Logging           LoggingConfig       `yaml:"logging"`
+	Filename          string              `yaml:"-"`
+	UnknownKeys       []UnknownKey        `yaml:"-"` // keys in the file that nothing reads
+	// MetricsSource selects the dashboard runtime-metric backend
+	// (sampler | influx reading the ollametrics InfluxDB).
+	MetricsSource MetricsSourceConfig `yaml:"metrics_source,omitempty"`
+	Health        HealthConfig        `yaml:"health"`
 	Translators   TranslatorsConfig   `yaml:"translators"`
 	ModelRegistry ModelRegistryConfig `yaml:"model_registry"`
+	Dashboard     DashboardConfig     `yaml:"dashboard"`
 	Discovery     DiscoveryConfig     `yaml:"discovery"`
 	Server        ServerConfig        `yaml:"server"`
 	Proxy         ProxyConfig         `yaml:"proxy"`
@@ -131,8 +144,8 @@ type AccessPolicyConfig struct {
 // the existing HTTP listener at /internal/ui/.
 type DashboardConfig struct {
 	// AccessPolicy gates /internal/ui/* unconditionally whenever Enabled is
-	// true. GateInternalAPI exists for forward compatibility but is inert on
-	// this branch (see GateInternalAPI).
+	// true, and - with GateInternalAPI enabled - the operational API too
+	// (see GateInternalAPI).
 	AccessPolicy AccessPolicyConfig `yaml:"access_policy"`
 
 	// Enabled controls whether /internal/ui/* routes are registered at all.
@@ -140,13 +153,36 @@ type DashboardConfig struct {
 	// governs whether they are ever served.
 	Enabled bool `yaml:"enabled"`
 
-	// GateInternalAPI is reserved for a later change that opts the rest of
-	// /internal/* (and /version) into the same AccessPolicy. It is INERT for
-	// now: setting it true has no effect. Defaults to false because
-	// defaulting it on would silently break existing deployments that scrape
-	// /internal/metrics or poll /internal/health from hosts the policy would
-	// reject. The field ships now so that later change needs no config migration.
+	// GateInternalAPI opts the rest of the operational API - /internal/*
+	// (except the /internal/health probe) and /version - into the same
+	// AccessPolicy that guards /internal/ui/*. Defaults to false: enabling
+	// it would silently break deployments that scrape /internal/metrics or
+	// poll the status endpoints from hosts the policy rejects. The
+	// dashboard served from this process keeps working when enabled: its
+	// requests originate from the operator's browser through the same
+	// address classes the policy admits.
 	GateInternalAPI bool `yaml:"gate_internal_api"`
+
+	// Polling overrides the embedded dashboard's client poll intervals. Zero
+	// values mean "unset" and keep the dashboard's own defaults; the values
+	// are advisory (a client may be closed and reopened), so they are not
+	// validated beyond being non-negative.
+	Polling DashboardPollingConfig `yaml:"polling,omitempty"`
+}
+
+// DashboardPollingConfig carries optional poll-interval overrides for the
+// embedded dashboard. They are published verbatim (converted to ms) on
+// /internal/ui/config.json and the UI applies them to its stores.
+type DashboardPollingConfig struct {
+	// OverviewInterval is how often the overview/health poll runs (default 5s).
+	OverviewInterval time.Duration `yaml:"overview_interval,omitempty"`
+	// EndpointsInterval is how often the endpoints poll runs (default 10s).
+	EndpointsInterval time.Duration `yaml:"endpoints_interval,omitempty"`
+	// ModelsInterval is how often the models poll runs (default 15s).
+	ModelsInterval time.Duration `yaml:"models_interval,omitempty"`
+	// ObserveInterval is how often the power/cost/GPU rollups poll (default 10s).
+	// These are Influx rollup queries, so a much slower cadence is reasonable.
+	ObserveInterval time.Duration `yaml:"observe_interval,omitempty"`
 }
 
 // ParsedCIDRs returns the CIDR nets populated by AccessPolicyConfig.Validate.
@@ -160,17 +196,17 @@ func (c *DashboardConfig) ParsedCIDRs() []*net.IPNet {
 // to. No-op when the dashboard is disabled, so an explicit off switch validates
 // clean without forcing the operator to also populate the allowlists.
 //
-// GateInternalAPI is deliberately inert for now (the wrapping that would
-// extend AccessPolicy to the rest of /internal/* isn't implemented yet), so a
-// startup slog.Warn fires when it is set true. Without the warning an operator
-// who sets the flag sees silent acceptance, assumes the gate is active, and
-// is surprised when /internal/* stays open. The field itself is kept so that
-// later change needs no config migration.
+// GateInternalAPI is enforced by the route wiring (Application.internalAPIGate),
+// so a startup slog.Warn fires when it is set true, naming the effective
+// state: enabling the gate moves /internal/* (health probe exempt) and
+// /version behind the access policy, and scrapes from unlisted hosts will
+// start receiving 403. The default (false) stays silent - the shipped
+// behaviour is ungated by design.
 func (c *DashboardConfig) Validate() error {
 	if c.GateInternalAPI {
-		slog.Warn("dashboard.gate_internal_api is set but inert on this build; /internal/* is NOT gated by the dashboard access policy",
+		slog.Warn("dashboard.gate_internal_api is enabled; the dashboard access policy now gates /internal/* (except /internal/health) and /version",
 			"gate_internal_api", true,
-			"reason", "wrapping is not yet wired; treating the flag as a no-op to preserve existing monitoring scrapes")
+			"reason", "requests from hosts outside dashboard.access_policy are refused with 403; point monitoring scrapes at an allowlisted host")
 	}
 	if !c.Enabled {
 		return nil
@@ -236,33 +272,114 @@ type ServerRateLimits struct {
 // and routes subsequent turns to the same backend, maximising KV-cache reuse.
 type StickySessionConfig struct {
 	// KeySources lists the ordered cascade of strategies used to identify a conversation.
-	// The first match wins: session_header, prefix_hash, auth_header, ip.
+	// The first match wins: session_header, first_user_message, prefix_hash,
+	// auth_header, ip. Unknown names are rejected at startup (see Validate) -
+	// they used to be skipped silently, so a typo quietly removed one layer of
+	// the cascade.
 	KeySources     []string `yaml:"key_sources"`
 	MaxSessions    uint64   `yaml:"max_sessions"`
 	IdleTTLSeconds int      `yaml:"idle_ttl_seconds"`
 	// PrefixHashBytes is how many leading bytes of the messages field to hash.
 	// Larger values increase hash uniqueness at the cost of slightly more CPU per request.
-	PrefixHashBytes int  `yaml:"prefix_hash_bytes"`
-	Enabled         bool `yaml:"enabled"`
+	PrefixHashBytes int `yaml:"prefix_hash_bytes"`
+	// KeyScanBytes is how many leading bytes of the request body the handler
+	// buffers before computing a key. It only matters for sources that look
+	// past the opening of the messages array: an agent's system prompt is
+	// typically tens of kilobytes, so first_user_message needs a budget well
+	// above prefix_hash_bytes or it never reaches the user turn and
+	// contributes nothing. The handler reads max(prefix_hash_bytes,
+	// key_scan_bytes) and restores the body, so this is a per-request copy of
+	// at most this many bytes.
+	KeyScanBytes int  `yaml:"key_scan_bytes"`
+	Enabled      bool `yaml:"enabled"`
+}
+
+// stickyKeySourceNames are the key_sources values balancer.ComputeStickyKey
+// implements. Keep in sync with the switch in
+// internal/adapter/balancer/sticky.go.
+var stickyKeySourceNames = []string{"session_header", "first_user_message", "prefix_hash", "auth_header", "ip"}
+
+// Validate rejects a key_sources entry that no affinity source implements.
+// Request-time behaviour for an unknown name is to skip it silently, which
+// removes that layer of the cascade without any operator-visible signal; the
+// only one that was ever plausible in the field (a misspelled session_header)
+// therefore looked like "sticky sessions do not work". Cheap enough to run at
+// startup only, so it is checked when the feature is enabled.
+func (s StickySessionConfig) Validate() error {
+	if !s.Enabled {
+		return nil
+	}
+
+	known := make(map[string]struct{}, len(stickyKeySourceNames))
+	for _, name := range stickyKeySourceNames {
+		known[name] = struct{}{}
+	}
+
+	for _, src := range s.KeySources {
+		if _, ok := known[src]; !ok {
+			return fmt.Errorf("key_sources: unknown source %q (valid: %s)", src, strings.Join(stickyKeySourceNames, ", "))
+		}
+	}
+
+	if s.KeyScanBytes < 0 {
+		return errors.New("key_scan_bytes must be >= 0")
+	}
+	if s.PrefixHashBytes < 0 {
+		return errors.New("prefix_hash_bytes must be >= 0")
+	}
+
+	return nil
 }
 
 // ProxyConfig holds proxy-specific configuration
 type ProxyConfig struct {
-	ProfileFilter         *domain.FilterConfig `yaml:"profile_filter,omitempty"`
-	Engine                string               `yaml:"engine"`
-	LoadBalancer          string               `yaml:"load_balancer"`
-	Profile               string               `yaml:"profile"`
-	StickySessions        StickySessionConfig  `yaml:"sticky_sessions"`
-	ConnectionTimeout     time.Duration        `yaml:"connection_timeout"`
-	ConnectionKeepAlive   time.Duration        `yaml:"connection_keep_alive"`
-	ResponseTimeout       time.Duration        `yaml:"response_timeout"`
-	ReadTimeout           time.Duration        `yaml:"read_timeout"`
-	ResponseHeaderTimeout time.Duration        `yaml:"response_header_timeout"`
-	TLSHandshakeTimeout   time.Duration        `yaml:"tls_handshake_timeout"`
-	RetryBackoff          time.Duration        `yaml:"retry_backoff"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
-	StreamBufferSize      int                  `yaml:"stream_buffer_size"`
-	MaxRetries            int                  `yaml:"max_retries"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
-	Retry                 RetryConfig          `yaml:"retry"`
+	ProfileFilter *domain.FilterConfig `yaml:"profile_filter,omitempty"`
+
+	// LoadProbe arms the assignment-time occupancy probe used by
+	// proxy.load_balancer: "least-load". Off by default: with Enabled false, or
+	// with any other balancer, the gateway is byte-identical to a build without
+	// the feature - no probe round is ever issued. Boot-validated via
+	// LoadProbeConfig.Validate.
+	LoadProbe    LoadProbeConfig `yaml:"load_probe"`
+	Engine       string          `yaml:"engine"`
+	LoadBalancer string          `yaml:"load_balancer"`
+	Profile      string          `yaml:"profile"`
+	// RetryOnStatus arms backend-error failover: backend HTTP status codes
+	// (4xx/5xx, e.g. [429, 503]) that rotate the request to the next endpoint
+	// BEFORE the first response byte reaches the client. A rotated-away refusal
+	// is never forwarded; tried endpoints are excluded exactly like the
+	// connection-error path. Suppressions are the same: once any byte is
+	// flushed (streaming started) the response passes through untouched.
+	// Empty (default) = byte-identical to a gateway without the feature:
+	// status codes reach the client as the backend answered. Boot-validated
+	// via ProxyConfig.Validate - entries must be 4xx/5xx.
+	RetryOnStatus  []int               `yaml:"retry_on_status"`
+	StickySessions StickySessionConfig `yaml:"sticky_sessions"`
+	// BusyQueueDepth is the FLEET-DEFAULT arm for load-aware Busy steering: a
+	// probe-healthy endpoint whose engine queue depth (admitted count:
+	// processing + queued, not the waiting queue alone) is at or above this
+	// value is graded Busy (routable, SWRR weight 0.3) so NEW conversations
+	// steer away from a saturating node before it starts refusing.
+	// Default 8; 0 = off fleet-wide. Individual endpoints override it with
+	// their own busy_queue_depth (endpoint config), which is how a fleet mixes
+	// thresholds per host. Nothing is graded while the resolved threshold is
+	// 0 or the queue signal is absent or older than 90s.
+	// Requires runtime_metrics on the endpoint: the queue signal is the engine
+	// scrape under the sampler, and the llm_runtime queue_depth gauge under
+	// metrics_source influx (influxRuntimeMetricsProvider.QueueDepthFor), so
+	// grading is armed in BOTH metrics modes. It stays inert when the queue
+	// signal is absent, zero, or older than 90s.
+	BusyQueueDepth        int           `yaml:"busy_queue_depth"`
+	ConnectionTimeout     time.Duration `yaml:"connection_timeout"`
+	ConnectionKeepAlive   time.Duration `yaml:"connection_keep_alive"`
+	ResponseTimeout       time.Duration `yaml:"response_timeout"`
+	ReadTimeout           time.Duration `yaml:"read_timeout"`
+	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout"`
+	TLSHandshakeTimeout   time.Duration `yaml:"tls_handshake_timeout"`
+	RetryBackoff          time.Duration `yaml:"retry_backoff"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
+	StreamBufferSize      int           `yaml:"stream_buffer_size"`
+	MaxRetries            int           `yaml:"max_retries"` // Deprecated: unused, set proxy.retry instead. TODO: Removal: v0.1.0
+	Retry                 RetryConfig   `yaml:"retry"`
 }
 
 // RetryConfig controls failover between endpoints for a single request. Only
@@ -271,6 +388,80 @@ type RetryConfig struct {
 	MaxAttempts   int  `yaml:"max_attempts"`   // 0 = every eligible endpoint once
 	Enabled       bool `yaml:"enabled"`        // false = one attempt, no failover
 	NonIdempotent bool `yaml:"non_idempotent"` // allow POST/PATCH/DELETE to fail over after a connection failure
+}
+
+// Validate rejects a retry_on_status entry that is not a 4xx/5xx code. The
+// failover this key arms exists for BACKEND REFUSALS (429 rate-limit, 503
+// unavailable): a 2xx/3xx entry describes nothing to recover from, and a 0,
+// negative, or 6xx+ entry is a typo that would silently match no response,
+// making the feature look broken in the field. A bad entry is therefore a
+// boot error, not a request-time no-op - same precedent as
+// StickySessions.Validate, where a misspelled key_source used to be skipped
+// silently and read as "sticky sessions do not work".
+func (p ProxyConfig) Validate() error {
+	for _, code := range p.RetryOnStatus {
+		if code < 400 || code > 599 {
+			return fmt.Errorf("retry_on_status: %d is not a 4xx/5xx status code (only backend refusal codes may trigger endpoint failover)", code)
+		}
+	}
+	if err := p.LoadProbe.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// LoadProbeConfig configures the one round of occupancy probes the gateway
+// fires when a NEW conversation needs a node (a sticky miss). It is not a
+// poller: nothing runs on a timer, and conversations already pinned to a node
+// never trigger a probe (sticky.go returns before the balancer runs).
+//
+// The measured cost that sets these defaults: radiance answers /health in
+// ~1.0 ms with a 63-byte body, /metrics in ~1.8 ms with a 34 KB body, on the
+// live LAN (2026-11-03, also while 4 generations were mid-flight: 1.1-2.2 ms).
+// Timeout is therefore ~250x the observed cost and only pays out when an
+// engine is wedged.
+type LoadProbeConfig struct {
+	// HealthPath is the endpoint path probed first (default "/health").
+	HealthPath string `yaml:"health_path"`
+	// ActiveField is the JSON number in that response counting admitted
+	// requests (default "in_flight": radiance's field). When the path or field
+	// is absent the probe falls back to the endpoint's /metrics gauges via the
+	// runtime dialect, and finally to the gateway's own connection count.
+	ActiveField string `yaml:"active_field"`
+	// Timeout bounds ONE endpoint probe. An endpoint that does not answer
+	// inside it is reported as unknown and ranks on the gateway's own live
+	// connection count, not on a fabricated zero.
+	Timeout time.Duration `yaml:"timeout"`
+	// FanOutBudget bounds the whole parallel round. It must be >= Timeout
+	// (a budget below the per-probe timeout would cancel every probe while it
+	// was still within its own allowance). Keep it small: this is added to the
+	// first request of a new conversation.
+	FanOutBudget time.Duration `yaml:"fan_out_budget"`
+	// Enabled is the master switch: false = no probe round is ever issued.
+	Enabled bool `yaml:"enabled"`
+}
+
+// Validate rejects a load_probe configuration that cannot do its job. Boot
+// error, not a request-time no-op (same precedent as sticky_sessions
+// key_sources and retry_on_status: a silently inert knob reads as "the feature
+// is broken" in the field).
+func (l LoadProbeConfig) Validate() error {
+	if !l.Enabled {
+		return nil
+	}
+	if l.Timeout <= 0 {
+		return errors.New("load_probe.timeout must be > 0 when load_probe.enabled (a zero timeout cancels every probe before it is sent)")
+	}
+	if l.FanOutBudget > 0 && l.FanOutBudget < l.Timeout {
+		return fmt.Errorf("load_probe.fan_out_budget (%s) must be >= load_probe.timeout (%s): the round cannot end before its own probes are allowed to finish", l.FanOutBudget, l.Timeout)
+	}
+	if l.HealthPath != "" && l.HealthPath[0] != '/' {
+		return fmt.Errorf("load_probe.health_path must start with '/' (got %q)", l.HealthPath)
+	}
+	if l.ActiveField == "" {
+		return errors.New("load_probe.active_field must not be empty when load_probe.enabled")
+	}
+	return nil
 }
 
 // DiscoveryConfig holds service discovery configuration
@@ -313,7 +504,25 @@ type AuthConfig struct {
 	Type         string `yaml:"type,omitempty"`
 }
 
-// EndpointConfig holds configuration for an AI inference endpoint
+// RuntimeMetricsConfig opts an endpoint into Prometheus exposition sampling
+// of its own inference engine.
+type RuntimeMetricsConfig struct {
+	// Kind pins the metric dialect ("vllm", "llamacpp", "radiance") for
+	// endpoints whose type alone does not identify it, e.g. a radiance
+	// backend registered as openai-compatible. Omit only when the type
+	// identifies the backend; there is no name heuristic - an endpoint
+	// whose type resolves to no known kind is tracked but not sampled.
+	Kind string `yaml:"kind,omitempty"`
+	// Path overrides the metrics scrape target path (default "/metrics").
+	// An absolute URL is honoured too, for engines serving metrics on a
+	// separate port.
+	Path     string        `yaml:"path,omitempty"`
+	Interval time.Duration `yaml:"interval"`
+	Timeout  time.Duration `yaml:"timeout"`
+	Enabled  bool          `yaml:"enabled"`
+}
+
+// EndpointConfig holds configuration for an AI inference endpoint.
 type EndpointConfig struct {
 	ModelFilter *domain.FilterConfig `yaml:"model_filter,omitempty"`
 	Auth        *AuthConfig          `yaml:"auth,omitempty"`
@@ -321,7 +530,13 @@ type EndpointConfig struct {
 	// Priority uses a pointer so nil means "omitted in config" rather than explicitly zero.
 	// This lets applyEndpointDefaults distinguish "user set 0" from "user said nothing",
 	// since 0 is a valid, lower-than-default priority value.
-	Priority       *int          `yaml:"priority"`
+	Priority       *int                  `yaml:"priority"`
+	RuntimeMetrics *RuntimeMetricsConfig `yaml:"runtime_metrics,omitempty"`
+	// BusyQueueDepth overrides proxy.busy_queue_depth for THIS endpoint only:
+	// Busy grading threshold on the engine's admitted-request count
+	// (processing + queued). Unset = inherit the global (default 8);
+	// 0 = this host is never graded Busy. Negative is a boot error.
+	BusyQueueDepth *int          `yaml:"busy_queue_depth,omitempty"`
 	URL            string        `yaml:"url"`
 	Name           string        `yaml:"name"`
 	Type           string        `yaml:"type"`
@@ -329,7 +544,13 @@ type EndpointConfig struct {
 	ModelURL       string        `yaml:"model_url"`
 	CheckInterval  time.Duration `yaml:"check_interval"`
 	CheckTimeout   time.Duration `yaml:"check_timeout"`
-	PreservePath   bool          `yaml:"preserve_path"`
+	// DisableCircuitBreaker excludes THIS endpoint from the request-path
+	// circuit breaker: failures are still counted in stats, but requests are
+	// never refused with "circuit breaker open". Intended for endpoints that
+	// share a failure domain with bursty low-timeout clients (e.g. NPU models
+	// queued behind a batch-1 engine on the same port). Default false.
+	DisableCircuitBreaker bool `yaml:"disable_circuit_breaker,omitempty"`
+	PreservePath          bool `yaml:"preserve_path"`
 }
 
 // LoggingConfig holds logging configuration
@@ -601,5 +822,103 @@ func (c *Config) ValidateModelAliases() error {
 		}
 	}
 
+	return nil
+}
+
+// HealthConfig controls how the overall system status shown on the dashboard
+// is computed. Two independent modes exist:
+//
+//   - "host" (default): the status is derived from the endpoint fleet, the
+//     historical behaviour. A healthy ratio of endpoints plus the proxy-wide
+//     success rate decide the verdict.
+//   - "model": the status is derived from a configured list of models/aliases
+//     (Models). Every model in the list must be healthy for the system to be
+//     healthy; a partial list is degraded; none healthy is critical.
+//
+// SuccessRate holds the success-rate thresholds applied in both modes. The
+// defaults (90/95) reproduce the historical hard-coded behaviour, so a
+// no-config startup is unchanged.
+type HealthConfig struct {
+	Mode        string                `yaml:"mode"`
+	Models      []string              `yaml:"models"`
+	SuccessRate SuccessRateThresholds `yaml:"success_rate"`
+}
+
+// SuccessRateThresholds are the proxy/model success-rate percentages below
+// which the verdict escalates. critical_below is the stricter (lower) bound:
+// a success rate below it forces "critical"; a rate between it and
+// degraded_below forces "degraded".
+type SuccessRateThresholds struct {
+	CriticalBelow float64 `yaml:"critical_below"`
+	DegradedBelow float64 `yaml:"degraded_below"`
+}
+
+// Validate checks the health configuration for values that would be a startup
+// error rather than a runtime surprise. An invalid mode is a config bug and
+// fails loudly; an empty model list is deliberately allowed because models
+// legitimately appear and disappear at runtime (the evaluator falls back to
+// host mode at compute time in that case).
+//
+// The success-rate thresholds are optional: when both are zero the standard
+// defaults (90/95) apply, so a config that omits them - or a hand-built config
+// that never sets them - still validates. When they are set, both must be in
+// (0, 100] and critical_below must not exceed degraded_below.
+func (c *HealthConfig) Validate() error {
+	switch c.Mode {
+	case HealthModeHost, HealthModeModel:
+		// valid
+	case "":
+		// Absent mode: DefaultConfig supplies "host". Tolerate an empty
+		// value here so a config that omits the whole health block still
+		// loads; the evaluator treats an empty mode as host.
+	default:
+		return fmt.Errorf("health.mode must be \"host\" or \"model\", got %q", c.Mode)
+	}
+
+	for i, name := range c.Models {
+		if name == "" {
+			return fmt.Errorf("health.models has an empty entry at position %d", i)
+		}
+		if strings.TrimSpace(name) != name {
+			return fmt.Errorf("health.models entry %q contains leading/trailing whitespace", name)
+		}
+	}
+
+	critical, degraded := c.SuccessRate.CriticalBelow, c.SuccessRate.DegradedBelow
+	switch {
+	case critical == 0 && degraded == 0:
+		// Unset: the standard defaults apply.
+	case critical == 0 || degraded == 0:
+		return errors.New("health.success_rate: critical_below and degraded_below must both be set or both left empty")
+	case critical <= 0 || critical > 100:
+		return fmt.Errorf("health.success_rate.critical_below must be between 0 and 100, got %g", critical)
+	case degraded <= 0 || degraded > 100:
+		return fmt.Errorf("health.success_rate.degraded_below must be between 0 and 100, got %g", degraded)
+	case critical > degraded:
+		return fmt.Errorf("health.success_rate.critical_below (%g) must not exceed degraded_below (%g)", critical, degraded)
+	}
+
+	return nil
+}
+
+// ValidateModelCapabilities boot-validates model_capabilities declarations:
+// a typo must not silently ship a blind endpoint (precedent:
+// StickySessions.Validate). The valid-name set must stay in lockstep with
+// discovery.canonicalCapabilityFlags (pinned by a unit test).
+func (c *Config) ValidateModelCapabilities() error {
+	valid := map[string]bool{"vision": true, "audio-transcription": true, "audio-speech": true}
+	for modelID, caps := range c.ModelCapabilities {
+		if modelID == "" {
+			return errors.New("model_capabilities: empty model id")
+		}
+		if len(caps) == 0 {
+			return fmt.Errorf("model_capabilities %q: empty capability list", modelID)
+		}
+		for _, capName := range caps {
+			if !valid[capName] {
+				return fmt.Errorf("model_capabilities %q: unknown capability %q (valid: vision, audio-transcription, audio-speech)", modelID, capName)
+			}
+		}
+	}
 	return nil
 }

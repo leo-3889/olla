@@ -22,7 +22,12 @@ type ModelDetails struct {
 	ModifiedAt        *time.Time `json:"modified_at,omitempty"`
 	Checkpoint        *string    `json:"checkpoint,omitempty"` // Lemonade: HuggingFace model path
 	Recipe            *string    `json:"recipe,omitempty"`     // Lemonade: inference engine (oga-cpu, oga-npu, llamacpp, flm)
-	Families          []string   `json:"families,omitempty"`
+	// Capabilities are the engine's OWN feature declarations from its
+	// /v1/models entry (radiance/vLLM advertise e.g. image=true). The
+	// registry treats them as the most-trusted capability source; name
+	// patterns are the fallback.
+	EngineCapabilities map[string]bool `json:"engine_capabilities,omitempty"`
+	Families           []string        `json:"families,omitempty"`
 	// Capabilities are capabilities the backend declared for the model, already in
 	// Olla's vocabulary (vision, function_calling). They are added to what the
 	// model's kind and name imply.

@@ -57,7 +57,74 @@ proxy:
   # - "streaming": No buffering, tokens stream immediately, low latency & low memory usage
   # - "standard": Normal HTTP delivery without forced flushing, suitable for REST APIs
   profile: "auto" # Available: auto, streaming, standard
-  load_balancer: "least-connections" # Available: round-robin, least-connections, priority
+  load_balancer: "least-connections" # Available: round-robin, least-connections, priority, least-load
+  # least-load: new conversations (sticky misses) go to the emptiest endpoint
+  # in the top priority tier, measured from the engines directly at
+  # assignment time. Needs the load_probe block below enabled; without the
+  # probe it behaves exactly like "priority". Pinned conversations never
+  # probe and never move. See docs/content/concepts/load-balancing.md.
+  # Assignment-time occupancy probe, used only by load_balancer: "least-load".
+  # It measures how busy each engine is AT THE MOMENT a new conversation needs
+  # a node - by asking the engine itself - never from InfluxDB and never on a
+  # background timer. Requests already pinned by sticky sessions never trigger
+  # a probe, so the cost lands only on a new conversation's first request.
+  load_probe:
+    # Master switch (default false). While false nothing is probed, nothing is
+    # polled, and "least-load" selects exactly like "priority" - byte-identical
+    # behavior to a build without this feature. Setting it true while the
+    # balancer is not "least-load" logs a startup warning and changes nothing.
+    enabled: false
+    # Per-endpoint request budget: how long one engine may take to answer the
+    # probe before it is treated as UNKNOWN. An unknown endpoint is ranked
+    # behind every endpoint that answered (absence is never read as "idle"),
+    # ordered among unknowns by the gateway's own live connection count.
+    timeout: 250ms
+    # Whole-round budget shared by all endpoints probed for one selection
+    # (probes fire in parallel). This is the worst-case latency the probe can
+    # add to a new conversation's first request; healthy engines answer in
+    # ~1-4 ms, so the budget only pays out when an engine is wedged. A
+    # positive value below timeout is a boot error (the round would end
+    # before its own probes' allowance); 0 or negative is not an error - the
+    # probe silently uses max(2 x timeout, 400ms) instead.
+    fan_out_budget: 400ms
+    # Path probed on each endpoint URL for the primary load signal. "/health"
+    # is the radiance/vLLM-standard liveness route and stays tiny (~63 B), so
+    # probing it is effectively free for the engine.
+    health_path: "/health"
+    # JSON number in the health response counting ADMITTED requests -
+    # processing plus queued inside the engine. Radiance reports this exactly
+    # as in_flight. It includes traffic the gateway does not proxy (a direct
+    # client hits the engine and moves this number), which is precisely the
+    # load a gateway-connection-count balancer cannot see. When the field or
+    # the path is missing, the probe falls back to the endpoint's /metrics
+    # gauges (radiance:http_queue_depth, else vllm:num_requests_running +
+    # vllm:num_requests_waiting). If neither yields a reading the endpoint is
+    # UNKNOWN - there is no connection-count fallback reading: it ranks
+    # behind every answered endpoint, ordered among unknowns by the
+    # gateway's own live connection count (see timeout above).
+    active_field: "in_flight"
+  # Load-aware Busy steering: a probe-healthy endpoint whose engine queue depth
+  # is at/above this value is graded "busy" - it stays routable at weight 0.3, so
+  # new conversations steer away from a saturating node before it starts refusing.
+  # The graded number is the engine's ADMITTED count (processing + queued; on
+  # radiance it is exactly /health in_flight), never the waiting queue alone.
+  # This is the FLEET DEFAULT (8); each endpoint may override it with its own
+  # busy_queue_depth (see the endpoints block - unset inherits, 0 turns the
+  # label off for that host only). Affects selection anywhere the priority-style
+  # weighted rotation runs - "priority", and "least-load" ties and probe-off -
+  # and needs runtime_metrics on the endpoint (queue signal: engine scrape, or
+  # the llm_runtime queue_depth gauge under metrics_source: influx). Grading is
+  # inert where that signal is absent, zero, or older than 90s, so the default
+  # is harmless for engines without queue reporting. Busy endpoints stay
+  # routable - lower this only after measuring real load.
+  busy_queue_depth: 8
+  # Backend-error failover (opt-in): backend HTTP status codes that rotate the
+  # request to the next endpoint BEFORE the first byte reaches the client. A
+  # rotated-away refusal is never forwarded; tried endpoints are excluded,
+  # exactly like connection-error failover. Once any byte is flushed
+  # (streaming started) the response passes through untouched. Every entry
+  # must be a 4xx/5xx code - anything else is a boot error.
+  retry_on_status: [] # e.g. [429, 503]. [] = off (default): status codes reach the client exactly as the backend answered.
   # stream_buffer_size: 8192 # Buffer size per request - larger = fewer syscalls, more memory. Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB).
   connection_timeout: 60s
   connection_keep_alive: 30s # TCP keep-alive interval for backend connections
@@ -70,15 +137,33 @@ proxy:
   # Routes repeat turns in a conversation to the same backend, maximising KV-cache
   # hit rates for long multi-turn sessions at the cost of reduced load distribution.
   sticky_sessions:
-    enabled: false              # opt-in: route same-prefix conversations to same backend
+    enabled: false              # opt-in: route each conversation to the backend that started it
     idle_ttl_seconds: 600       # 10-min sliding window (refreshed on each matched request)
     max_sessions: 10000         # LRU evicts oldest sessions when full
-    key_sources:                # tried in order; first match wins
+    key_sources:                # tried in order; first match wins. Unknown names are a
+                                # startup error (they used to be skipped silently, so a
+                                # typo quietly deleted one layer of the cascade).
       - "session_header"        # X-Olla-Session-ID header (explicit client opt-in)
-      - "prefix_hash"           # 64-bit FNV-1a hash of first N bytes of messages JSON (best cache locality)
+      - "first_user_message"    # FNV-1a hash of the first non-system turn: keys ONE
+                                # conversation, stable across its later turns. Ordered
+                                # ahead of prefix_hash on purpose - see the note below.
+      - "prefix_hash"           # FNV-1a hash of first prefix_hash_bytes of messages JSON;
+                                # fallback for bodies with no user turn (system-only probes,
+                                # and it is the only source for shared-prefix affinity)
       - "auth_header"           # Authorization header hash (per-user affinity)
       # - "ip"                  # client IP (opt-in; unreliable behind NAT/Docker)
     prefix_hash_bytes: 512      # how many leading bytes of the messages field to hash
+    key_scan_bytes: 65536       # leading body bytes buffered to compute a key. The handler
+                                # reads max(prefix_hash_bytes, key_scan_bytes) and restores
+                                # the body. first_user_message needs this: an agent's system
+                                # prompt is tens of KB, so with a 512-byte read it would
+                                # never reach the user turn and contribute nothing.
+    # Why first_user_message beats prefix_hash for agent traffic: prefix_hash keys the
+    # opening bytes of the messages array, which is the SHARED system prompt, so every
+    # conversation from one agent produces the same key and the whole agent lands on one
+    # node for as long as the sliding TTL keeps refreshing. The first user turn is unique
+    # per conversation and resent verbatim on every later turn, so it pins exactly one
+    # conversation - the unit KV-cache affinity is worth having.
 
   # Failover: when a connection to a backend fails (refused, reset, network
   # unreachable), Olla marks that endpoint unhealthy and retries the request on
@@ -109,6 +194,7 @@ discovery:
         model_url: "/api/tags"
         health_check_url: "/"
         check_interval: 2s # How often to check when healthy
+        # busy_queue_depth: 4 # Per-host Busy threshold override (unset = inherit proxy.busy_queue_depth; 0 = never grade this host Busy)
         check_timeout: 1s
       - url: "http://localhost:1234"
         name: "local-lm-studio"
@@ -211,10 +297,14 @@ dashboard:
       - "::1/128"
     allowed_hosts:
       - "localhost"
-  # gate_internal_api is reserved for a future release and is inert today:
-  # setting it true has no effect (Olla logs a warning at startup if set).
-  # Once wired, it will extend the same access_policy to the rest of
-  # /internal/* and /version.
+  # gate_internal_api extends the SAME access_policy above to the rest of
+  # the operational API - /internal/status (and its /endpoints, /models
+  # sub-paths), /internal/metrics, /internal/stats/*, /internal/process -
+  # and /version, behind the identical CIDR/Host gate that guards
+  # /internal/ui*. /internal/health stays exempt (load-balancer probes).
+  # Off by default: enabling it 403s scrapes and polls from hosts the
+  # policy rejects, so point monitoring at an allowlisted address first.
+  # The boot log states the effective state when the knob is set.
   gate_internal_api: false
 
 # Model aliases allow mapping a single virtual model name to multiple actual model names
@@ -227,3 +317,47 @@ dashboard:
 #       - gpt-oss:120b          # Ollama format
 #       - gpt-oss-120b-MLX      # LM Studio MLX format
 #       - gguf_gpt_oss_120b.gguf  # llamacpp GGUF file
+
+# System health computation. "host" (the default) derives the overall status
+# from the endpoint fleet, as before. "model" derives it from the configured
+# list of models/aliases below: every model healthy -> healthy, some ->
+# degraded, none -> critical. The success-rate thresholds (percentages) apply
+# in both modes and default to 90/95, so a no-config startup is unchanged.
+# Uncomment to opt in to model-based health:
+#   health:
+#     mode: model
+#     models:
+#       - llama3:8b
+#       - qwen2.5:7b
+#     success_rate:
+#       critical_below: 90
+#       degraded_below: 95
+
+# Dashboard metric source. Default (absent or mode: sampler): the embedded
+# dashboard's runtime tiles come from olla's own /metrics scraper (see the
+# per-endpoint runtime_metrics blocks). Set mode: influx to read the
+# canonical series written by the ollametrics stack instead - then the
+# Power/Cost/GPU dashboard sections exist too. The Influx token is never
+# written here; token_env names an environment variable of this container.
+# Example (docker-internal URL only; host-published Influx ports are not
+# supported for queries):
+#   metrics_source:
+#     mode: influx
+#     influx:
+#       url: http://influxdb:8086
+#       org: grafana_org_name
+#       token_env: INFLUX_TOKEN
+#       bucket: llm/metrics
+#       costs_bucket: llm/costs
+#       stale_after: 60s
+#       token_lookback: 180d   # "Tokens (lifetime)" column window: per endpoint, the
+#                              # integral of the engine token counters (llm/metrics
+#                              # llm_runtime generation_tokens_total +
+#                              # prompt_tokens_total) over this window, integrated per
+#                              # UTC day so engine restarts cannot corrupt it (default
+#                              # 180d = llm/metrics retention). NOT the cost rollups -
+#                              # those are a lossy downstream derivation.
+#       power_attribution:
+#         halogen-395: plug-395
+#         radiance-9700-64: plug-box
+#       gpu_endpoints: [radiance-gpus]
