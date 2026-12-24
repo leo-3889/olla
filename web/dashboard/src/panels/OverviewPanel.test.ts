@@ -3,6 +3,10 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { overview } from '../lib/stores/overview.svelte';
 import { endpoints } from '../lib/stores/endpoints.svelte';
 import OverviewPanel from './OverviewPanel.svelte';
+import { COLUMNS_STORAGE_KEY } from '../lib/herd';
+import { bootstrap, DEFAULT_UI_CONFIG } from '../lib/stores/bootstrap.svelte';
+import { createPollStore } from '../lib/stores/poll-store.svelte';
+import type { ObserveResponse } from '../lib/types';
 import type {
   EndpointResponse,
   EndpointSummary,
@@ -108,6 +112,7 @@ function buildStatus(over: DeepPartial<StatusResponse> = {}): StatusResponse {
       total_failures: 0,
       security_violations: 7,
       has_traffic: true,
+      health_mode: 'host',
       ...over.system,
     },
   };
@@ -612,5 +617,177 @@ describe('Overview runtime cards independence', () => {
       expect(el.closest('[data-state]')).toBeNull();
       expect(el.querySelector('[data-state]')).toBeNull();
     }
+  });
+});
+
+
+describe('observe banner isolation from panel dim', () => {
+  // Same structural invariant as the overview banner: during a correlated
+  // outage (overview AND observe degraded) the observe banner - carrying the
+  // retry affordance - must not sit inside the [data-state] wrapper whose
+  // opacity dims the whole subtree.
+  it('renders the observe StatusBanner outside the .panel-data wrapper', async () => {
+    bootstrap.config = {
+      ...DEFAULT_UI_CONFIG,
+      metrics_source: 'influx',
+      sections: DEFAULT_UI_CONFIG.sections.map((s) => (s.id === 'power' || s.id === 'cost' || s.id === 'gpu' ? { ...s, enabled: true, reason: undefined } : s)),
+    };
+    const observe = createPollStore<ObserveResponse>({ name: 'observe-test', url: '/internal/ui/observe.json', intervalMs: 60000 });
+    bootstrap.observe = observe;
+    global.fetch = vi.fn(async () =>
+      jsonResponse({
+        schema: 1,
+        generated_at: new Date().toISOString(),
+        source: 'ollametrics',
+        power: [],
+        cost: { currency: 'EUR', hour: {}, day: {} },
+        gpus: [],
+        gpus_absent: [],
+      }),
+    );
+    observe.refresh();
+    await vi.waitFor(() => expect(observe.hasData).toBe(true));
+    global.fetch = vi.fn(async () => ({ status: 500, ok: false, headers: { get: () => null } }));
+    observe.refresh();
+    await vi.waitFor(() => expect(['stale', 'error']).toContain(observe.status));
+
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+
+    const panel = document.getElementById('panel-overview')!;
+    const banners = [...panel.querySelectorAll('.banner')];
+    expect(banners.length).toBeGreaterThan(0);
+    const observeBanner = banners[banners.length - 1]!;
+    const wrapper = panel.querySelector('.panel-data')!;
+    expect(wrapper).toBeTruthy();
+    expect(wrapper.contains(observeBanner)).toBe(false);
+    expect(observeBanner.parentElement).toBe(panel);
+
+    observe.stop();
+    bootstrap.observe = null;
+    bootstrap.config = DEFAULT_UI_CONFIG;
+  });
+});
+
+describe('degraded observe with no payload', () => {
+  // Audit P1 (2026-10-17): the first-ever 503 (fresh page load during an
+  // influx outage) left the poll-store data null, and every section - plus
+  // the observe banner carrying the retry affordance - was gated on
+  // observeData. Result: a blank page with no explanation and no retry.
+  // Degraded MUST render the section shells and the banner with no data.
+  it('renders section shells and the retry banner when the FIRST observe fetch fails', async () => {
+    bootstrap.config = {
+      ...DEFAULT_UI_CONFIG,
+      metrics_source: 'influx',
+      sections: DEFAULT_UI_CONFIG.sections.map((s) => (s.id === 'power' || s.id === 'cost' || s.id === 'gpu' ? { ...s, enabled: true, reason: undefined } : s)),
+    };
+    const observe = createPollStore<ObserveResponse>({ name: 'observe-test-p1', url: '/internal/ui/observe.json', intervalMs: 60000 });
+    bootstrap.observe = observe;
+    global.fetch = vi.fn(async () => ({ status: 503, ok: false, headers: { get: () => null } }));
+    observe.refresh();
+    await vi.waitFor(() => expect(observe.status).toBe('error'));
+    expect(observe.hasData).toBe(false);
+
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+
+    const panel = document.getElementById('panel-overview')!;
+    expect(panel.textContent).toContain('Power');
+    expect(panel.textContent).toContain('Cost');
+    expect(panel.textContent).toContain('GPUs');
+    const shells = [...panel.querySelectorAll('.observe-empty')].filter((el) => el.textContent?.includes('no data yet'));
+    expect(shells.length).toBe(3);
+    expect(panel.textContent).toContain('source error');
+    const banners = [...panel.querySelectorAll('.banner')];
+    expect(banners.length).toBeGreaterThan(0);
+
+    observe.stop();
+    bootstrap.observe = null;
+    bootstrap.config = DEFAULT_UI_CONFIG;
+  });
+});
+
+// Surface tests for the sticky tile and the glance traffic column (the
+// #3 surfacing): the tile is gated on sticky ENABLED (absent payload and
+// enabled:false both hide it - a feature that is off must not occupy an
+// ops tile), and the traffic column renders the Go zero value ('') as a
+// dash via ||, not ?? (an absent key in older fixtures is also a dash).
+describe('OverviewPanel sticky tile and glance traffic column', () => {
+  function cellUnderHeader(scope: ParentNode, label: string, row = 0): string | undefined {
+    const ths = [...scope.querySelectorAll('th')];
+    // Sortable headers carry a ↕/▲▼ marker; strip it before matching.
+    const idx = ths.findIndex((th) => th.textContent?.replace(/[\u2195\u25b2\u25bc]/g, '').trim() === label);
+    if (idx < 0) return undefined;
+    const tr = scope.querySelectorAll('tbody tr')[row];
+    if (!tr) return undefined;
+    return tr.querySelectorAll('td')[idx]?.textContent?.trim();
+  }
+
+  it('shows the sticky tile with live counters when sticky sessions are enabled', async () => {
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+    // status 'degraded' (not the 'healthy' the earlier tests leave in the
+    // overview store): refreshTyped gates on the status string, so an
+    // identical value would resolve on the previous test's stale payload.
+    await refreshTyped(
+      buildStatus({
+        system: {
+          status: 'degraded',
+          sticky: { enabled: true, active_sessions: 5, hits: 77, misses: 3, evictions: 1 },
+        },
+      }),
+      [buildEndpoint({ name: 'sticky-on-a', id: 'a-1' })]
+    );
+    const tile = tileByLabel('Sticky sessions');
+    expect(tile).toBeDefined();
+    expect(tile!.querySelector('.value')?.textContent?.trim()).toBe('5');
+    const sub = tile!.querySelector('.sub')?.textContent ?? '';
+    expect(sub).toContain('77 hits');
+    expect(sub).toContain('3 misses');
+    expect(sub).toContain('1 evictions');
+  });
+
+  it('hides the sticky tile when the feature is disabled', async () => {
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+    await refreshTyped(buildStatus({ system: { sticky: { enabled: false } } }), [
+      buildEndpoint({ name: 'sticky-off-a', id: 'a-2' }),
+    ]);
+    expect(tileByLabel('Sticky sessions')).toBeUndefined();
+  });
+
+  it('hides the sticky tile when the payload has no sticky block (older backend)', async () => {
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+    await refreshTyped(buildStatus({ system: { status: 'healthy' } }), [
+      buildEndpoint({ name: 'sticky-absent-a', id: 'a-3' }),
+    ]);
+    expect(tileByLabel('Sticky sessions')).toBeUndefined();
+  });
+
+  it('renders per-endpoint traffic in the glance table and a dash for the empty zero value', async () => {
+    // Upstream renders the same /internal/status traffic string through the
+    // optional numeric traffic_bytes column; the fork's string column was the
+    // same data with the same dash-for-zero contract, so the contract is
+    // pinned here on the origin-line column.
+    localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify(['traffic_bytes']));
+    component = mount(OverviewPanel, { target: document.body });
+    flushSync();
+    const status = buildStatus();
+    // The glance row joins /internal/status/endpoints (rows) with the
+    // /internal/status endpoint payload (traffic source) on id; the traffic
+    // string is the only field this contract reads.
+    status.endpoints = [
+      { id: 'busy-1', name: 'busy', traffic: '1.50 KB' },
+      { id: 'idle-1', name: 'idle', traffic: '' },
+    ] as StatusResponse['endpoints'];
+    await refreshTyped(status, [
+      buildEndpoint({ name: 'busy', id: 'busy-1' }),
+      buildEndpoint({ name: 'idle', id: 'idle-1' }),
+    ]);
+    const table = document.querySelector('.glance table') ?? document.querySelector('table');
+    expect(table).not.toBeNull();
+    expect(cellUnderHeader(table!, 'Traffic', 0)).toBe('1.50 KB');
+    expect(cellUnderHeader(table!, 'Traffic', 1)).toBe('—');
   });
 });

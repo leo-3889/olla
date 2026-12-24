@@ -31,7 +31,7 @@ describe('router parse/serialize', () => {
 
   it('defaults to overview on an unrecognised panel', () => {
     expect(parseHash('#garbage')).toEqual({ panel: 'overview' });
-    expect(parseHash('#settings')).toEqual({ panel: 'overview' });
+    expect(parseHash('#no-such-panel')).toEqual({ panel: 'overview' });
   });
 
   it('drops the endpoint fragment when the panel is not endpoints', () => {
