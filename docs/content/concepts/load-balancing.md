@@ -3,13 +3,14 @@
 > :memo: **Default Configuration**
 > ```yaml
 > proxy:
->   load_balancer: "least-connections"  # least-connections, priority, or round-robin
+>   load_balancer: "least-connections"  # least-connections, priority, round-robin, or least-load
 > ```
 > **Supported**:
 > 
 > - `least-connections` _(default)_ - Routes to least busy endpoint
-> - `priority` - Routes to highest priority endpoint
+> - `priority` - Routes to the highest priority tier, rotating evenly inside it
 > - `round-robin` - Cycles through endpoints evenly
+> - `least-load` - Routes new conversations to the endpoint with fewest admitted requests (opt-in; requires `load_probe.enabled`)
 > 
 > **Environment Variable**: `OLLA_PROXY_LOAD_BALANCER`
 
@@ -30,14 +31,30 @@ Load balancing determines which backend endpoint receives each incoming request.
 
 ### Priority (Recommended)
 
-Priority-based selection routes to the highest-priority healthy endpoint first.
+Priority-based selection routes to the highest-priority routable endpoints first and spreads traffic evenly inside that tier.
 
 **How it works:**
 
 1. Endpoints assigned priority values (0-100, higher = preferred)
-2. Selects from highest priority tier only
-3. Within same priority, uses weighted random selection
+2. Selects from highest priority tier only (routable endpoints: Healthy, Busy, Warming)
+3. Within the tier, smooth weighted round-robin over the endpoints' status weights
+   (Healthy 1.0, Busy 0.3, Warming 0.1): each pass adds a candidate's weight to its
+   credit, the highest credit is served, the winner pays the tier's total weight
 4. Automatically falls back to lower priorities if higher ones fail
+
+The tie-break is **deterministic**. Two equal-weight twins alternate exactly - 1 000
+requests split 500/500 - and a 1.0/0.3/0.1 tier distributes 10/3/1 over a 14-request
+period, interleaved so the light node is never queued back to back. Rotation state is
+per-selector and keyed by endpoint URL, so aliases whose top tier contains the same
+endpoint share one queue, and an endpoint that returns from an outage pays back its
+deficit and settles back to an even share.
+
+This replaces a weighted **random** draw, which clumped: with two healthy twins at
+priority 100 a burst landed wherever the coin flips fell (live fleet: 7 288 requests on
+one node against 1 040 on the other over one gateway lifetime), and
+[Sticky Sessions](sticky-sessions.md) then locked the clump in for the affinity TTL.
+Pair the rotation with conversation-level sticky keys to get an even queue for new
+conversations and KV-cache affinity for every turn after the first.
 
 **Best for:**
 
@@ -143,6 +160,57 @@ discovery:
         name: "vllm-slow"
         type: "vllm"
 ```
+
+### Least Load
+
+Assigns **new conversations** to the endpoint carrying the fewest admitted
+requests (processing + queued), inside the highest priority tier.
+
+```yaml
+proxy:
+  load_balancer: "least-load"
+  load_probe:
+    enabled: true          # without this, least-load behaves exactly like priority
+    timeout: 250ms
+    fan_out_budget: 400ms
+```
+
+How a selection runs:
+
+1. **Sticky first.** With sticky sessions enabled, a pinned conversation is
+   answered before the balancer runs - existing sessions never move because
+   the fleet got busier. Least-load dispatches only sticky misses (new
+   conversations) and failover attempts.
+2. **Priority tiers unchanged.** Like `priority`, only the top tier is
+   eligible; a lower-priority endpoint serves when the top tier has no
+   routable member. "Least load" means emptiest *in the tier*.
+3. **One probe round per multi-endpoint selection**, fired at assignment
+   time - never on a timer, never from InfluxDB. The probe reads the engine
+   itself (health JSON field, else /metrics gauges) - there is no
+   connection-count reading. A node's reported load includes requests
+   the gateway did not proxy: engine load is engine load.
+4. An endpoint that did not answer ranks **behind every answered one**
+   (ordered by the gateway's own connection count), because absence is not
+   the measurement 0.
+5. Ties fall back to the smooth weighted round-robin of `priority`, so with
+   no load signal at all `least-load` is byte-identical to `priority`.
+
+Costs and limits:
+
+- The probe round adds at most `fan_out_budget` to the first request of a
+  new conversation; measured live-engine answers are 1-4 ms, and pinned
+  conversations pay nothing.
+- Parallel bursts are spread by per-selection reservations even before the
+  engine gauges move (8 concurrent requests on idle twins land 4/4).
+- `busy_queue_depth` (the health-probe Busy label, 5 s cadence, weight 0.3)
+  stays available: its reduced weight applies wherever the priority weighted
+  rotation runs, including least-load's tie pool and its probe-off path. The
+  assignment-time occupancy steering on top of it is the finer mechanism.
+  It is a fleet default (8 admitted requests; 0 = off) and each endpoint may
+  override it per host (`busy_queue_depth` in the endpoint block; unset
+  inherits, 0 disables for that host). The graded number is always the
+  engine's admitted count (processing + queued), never the waiting queue
+  alone.
 
 ## Strategy Comparison
 

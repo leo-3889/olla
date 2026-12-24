@@ -181,7 +181,14 @@ Proxy engine and request handling settings.
 |-------|------|---------|-------------|
 | `engine` | string | `"olla"` | Proxy engine (`olla` or `sherpa`; `sherpa` is in maintenance mode) |
 | `profile` | string | `"auto"` | Proxy profile (`auto`, `streaming`, `standard`) |
-| `load_balancer` | string | `"least-connections"` | Load balancer strategy (`round-robin`, `least-connections`, `priority`) |
+| `load_balancer` | string | `"least-connections"` | Load balancer strategy (`round-robin`, `least-connections`, `priority`, `least-load`) |
+| `load_probe` | object | disabled | Assignment-time occupancy probe used by `load_balancer: least-load`. Off by default; nothing is probed and nothing is polled until enabled. |
+| `load_probe.enabled` | bool | `false` | Master switch. `true` while `load_balancer` is not `least-load` logs a startup warning and changes nothing. |
+| `load_probe.timeout` | duration | `250ms` | Per-endpoint probe budget. An endpoint that does not answer in time is treated as unknown and ranked behind every endpoint that answered (never as idle). |
+| `load_probe.fan_out_budget` | duration | `400ms` | Whole-round budget. This is the worst-case latency added to the FIRST request of a new conversation (pinned conversations never probe). A positive value below `timeout` fails boot while the probe is enabled; `0`/unset is not an error - the probe silently auto-raises it to max(2×`timeout`, 400ms). Live measurement: engines answer in ~1-4 ms, so the budget only pays out on a wedged engine. |
+| `load_probe.health_path` | string | `"/health"` | Endpoint path probed first. |
+| `load_probe.active_field` | string | `"in_flight"` | JSON number in that response counting ADMITTED requests (processing + queued). Radiance reports exactly this. When the field is absent the probe falls back to the endpoint's `/metrics` gauges (`radiance:http_queue_depth`, else `vllm:num_requests_running` + `vllm:num_requests_waiting`). There is no connection-count fallback reading: an endpoint that yields neither is UNKNOWN and ranks behind every endpoint that answered, ordered among unknowns by the gateway's own live connection count. |
+| `busy_queue_depth` | int | `8` | Fleet-default load-aware Busy steering (affects selection anywhere priority-style weighted rotation runs: `priority`, and `least-load` ties / probe-off): a probe-healthy endpoint whose engine queue depth is at/above this value is graded `busy` (routable, weight 0.3), so new conversations steer away from a saturating node BEFORE it refuses connections. The graded value is the engine's ADMITTED count (processing + queued), never the waiting queue alone. 0 = off fleet-wide. Each endpoint can override it (`busy_queue_depth` in the endpoint block; unset inherits, 0 disables for that host). Requires `runtime_metrics` enabled on the endpoint: the queue signal is the engine scrape under the sampler, and the `llm_runtime` `queue_depth` gauge under `metrics_source: influx` (so grading is live in both modes). Grading is inert when that signal is absent, zero, or older than 90s. Busy endpoints keep carrying traffic at the reduced weight, so lower this value only after measuring: on the live fleet `queue_depth >= 8` is routine under agent fan-out, and grading at 1-3 starves the healthy tier's weight budget. |
 
 Example:
 
@@ -250,6 +257,10 @@ With sticky sessions on, a failover moves the session's pin to the endpoint that
 
 **Deprecated:** `proxy.max_retries` and `proxy.retry_backoff` are still parsed but do nothing, and Olla logs a warning at startup when either is set to a non-zero value (an explicit `0` cannot be told from unset). They are not mapped onto `proxy.retry`; set that block instead. They will be removed in v0.1.0.
 
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `retry_on_status` | []int | `[]` (off) | Backend-error failover: HTTP status codes (4xx/5xx, e.g. `[429, 503]`) that rotate the request to the next endpoint BEFORE the first response byte reaches the client. A backend that refuses a request (rate-limit, overload) no longer pins the client to itself: the refusal is discarded, never forwarded, and the request is replayed on the next candidate with tried-endpoint exclusion, body restored, and the same attempt bound as connection-error failover. Suppressions are identical to the connection-error path: once any byte is flushed (streaming started) the response passes through untouched, and a non-idempotent request only rotates while its response has not started (an unstarted refusal consumed no side effect). When every candidate refuses, the last refusal passes through honestly. `[]` = byte-identical to a gateway without the feature. Entries outside 4xx/5xx are a startup error. |
+
 ### Streaming Settings
 
 | Field | Type | Default | Description |
@@ -294,8 +305,9 @@ KV-cache affinity routing for multi-turn LLM conversations. See [Sticky Sessions
 | `sticky_sessions.enabled` | bool | `false` | Enable affinity routing (opt-in) |
 | `sticky_sessions.idle_ttl_seconds` | int | `600` | Sliding TTL in seconds; 0 = no TTL expiry |
 | `sticky_sessions.max_sessions` | uint64 | `10000` | LRU capacity; oldest entry evicted when full |
-| `sticky_sessions.key_sources` | []string | `["session_header","prefix_hash","auth_header"]` | Ordered key source cascade; first match wins |
+| `sticky_sessions.key_sources` | []string | `["session_header","first_user_message","prefix_hash","auth_header"]` | Ordered key source cascade; first match wins. Unknown names are a startup error when enabled |
 | `sticky_sessions.prefix_hash_bytes` | int | `512` | Bytes of the messages field to hash for `prefix_hash` |
+| `sticky_sessions.key_scan_bytes` | int | `65536` | Leading body bytes buffered to compute a key; the handler reads `max(prefix_hash_bytes, key_scan_bytes)`. `first_user_message` needs the budget to get past a multi-KB system prompt |
 
 **Environment Variable**: `OLLA_PROXY_STICKY_SESSIONS_ENABLED` (only `enabled` is exposed as an env var)
 
@@ -309,10 +321,12 @@ proxy:
     max_sessions: 10000         # LRU cap
     key_sources:
       - "session_header"        # X-Olla-Session-ID header
-      - "prefix_hash"           # hash of messages prefix
+      - "first_user_message"    # hash of the first non-system turn (one key per conversation)
+      - "prefix_hash"           # hash of messages prefix (keys the shared prompt template)
       - "auth_header"           # hash of Authorization header
       # - "ip"                  # client IP (unreliable behind NAT)
     prefix_hash_bytes: 512
+    key_scan_bytes: 65536       # body bytes buffered for key computation
 ```
 
 ## Discovery Configuration
@@ -346,10 +360,12 @@ discovery:
 | `static.endpoints[].health_check_url` | string | No | Health check path (optional, uses profile default if not specified); a path starting with exactly one leading `/` or an absolute `http(s)://` URL, no `@` or `%40` |
 | `static.endpoints[].model_url` | string | No | Model discovery path (optional, uses profile default if not specified); a path starting with exactly one leading `/` or an absolute `http(s)://` URL, no `@` or `%40` |
 | `static.endpoints[].check_interval` | duration | No | Health check interval (default: `5s`) |
-| `static.endpoints[].check_timeout` | duration | No | Health check timeout (default: `2s`) |
+| `static.endpoints[].check_timeout` | duration | No | Health check timeout (default: `2s`). Enforced per probe: each check gets an http.Client whose hard timeout follows this budget (plus 1s slack), so budgets above the 5s historical client cap are effective |
+| `static.endpoints[].runtime_metrics` | object | No | Opt-in server-side `/metrics` sampler (see below) |
 | `static.endpoints[].model_filter` | object | No | Model filtering for this endpoint |
 | `static.endpoints[].auth` | object | No | Outbound authentication credentials (see below) |
 | `static.endpoints[].headers` | map[string]string | No | Custom outbound headers applied on every forwarded request |
+| `static.endpoints[].disable_circuit_breaker` | bool | No | Per-endpoint circuit-breaker opt-out (default: `false`). When `true`, refusals on this endpoint are never counted toward breaker trip: requests keep routing through persistent failures (the health checker still demotes). Intended for engines whose refusals are load signals, not faults (e.g. batch-1 NPU queues). |
 
 #### Endpoint Authentication (`auth:`)
 
@@ -453,6 +469,68 @@ Filter models at the endpoint level during discovery. See [Filter Concepts](filt
 |-------|------|-------------|
 | `model_filter.include` | []string | Models to include (glob patterns) |
 | `model_filter.exclude` | []string | Models to exclude (glob patterns) |
+
+#### Endpoint Runtime Metrics (`runtime_metrics:`)
+
+Olla can sample each backend's Prometheus `/metrics` endpoint server-side and surface a compact, capability-aware runtime view (generation/prefill throughput, prompt-cache hit rate, KV-cache utilisation) beside the endpoint. The browser never contacts the backend metrics endpoint directly; Olla caches one snapshot per endpoint and shares it between the dashboard API and the Olla Prometheus output. The data is also included in `/internal/status`, `/internal/status/endpoints`, and `/internal/metrics`, and status ETags change when the metrics change.
+
+This is **opt-in and disabled by default**. Add a `runtime_metrics` block to an endpoint to enable it:
+
+```yaml
+discovery:
+  static:
+    endpoints:
+      - url: "http://vllm.local:8000"
+        name: "vllm-qwen38"
+        type: "vllm"
+        runtime_metrics:
+          enabled: true     # required to turn the sampler on for this endpoint
+          interval: 10s     # how often to scrape this endpoint (default: 10s)
+          timeout: 3s       # per-scrape HTTP timeout (default: 3s)
+          kind: radiance    # metric dialect override (default: auto-detect)
+          path: /metrics    # scrape target path (or absolute URL)
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `runtime_metrics.enabled` | bool | Turn the sampler on for this endpoint. When the whole `runtime_metrics` block is absent the sampler is disabled for the endpoint. |
+| `runtime_metrics.interval` | duration | How often to scrape the endpoint's `/metrics` (default: `10s`). |
+| `runtime_metrics.timeout` | duration | Per-scrape HTTP timeout (default: `3s`). |
+| `runtime_metrics.kind` | string | Metric dialect: `vllm`, `llamacpp` (also accepted: `halogen`), or `radiance`. Pin it when the endpoint `type` alone does not identify the engine - e.g. a radiance backend registered as `openai-compatible`. Resolution is pinned kind, then endpoint type; there is **no name heuristic**. An endpoint that opts in but resolves to no known kind is tracked but not sampled, and every such endpoint (and every unrecognised kind value) is listed in a startup `WARNING`. Voice endpoints (transcription / TTS engines) have no supported metric dialect - do not enable `runtime_metrics` for them. |
+| `runtime_metrics.path` | string | Scrape target appended to the endpoint URL (default `/metrics`). An absolute URL is honoured too, for engines serving metrics on a separate port. |
+| `busy_queue_depth` | int | Per-host override of `proxy.busy_queue_depth` (Busy grading threshold on the engine's admitted-request count: processing + queued). Unset inherits the fleet default (`8`); `0` never grades THIS host Busy even while the fleet is armed; negative is a boot error. |
+
+Scrapes inherit the endpoint's custom `headers` and resolved `auth` headers, so authenticated backends work without extra configuration.
+
+**Exposed signals.** Generation and incremental-prefill throughput report the current value (latest sample), the average over the 10-minute reporting window, and the maximum within that window. Cache hit reports the current value and the window average. KV-cache usage is current-only. Signals the backend does not publish are omitted (rendered as `—` in the dashboard and absent from Prometheus). While a backend's counters keep publishing but stop moving (an idle engine), the *current* throughput values are dropped rather than frozen: the last measured rate is not presented as a live one.
+
+**Stale-data policy.** A failed scrape marks the last good snapshot *stale* and keeps its timestamp; the stale snapshot is retained while the endpoint keeps a routable status (`healthy`, `busy`, or `warming` - the states that still receive traffic). Endpoints that are not routable, opted out, or no longer resolve to a dialect serve no snapshot at all. In the dashboard, stale values render as `—` with a tooltip carrying the last sample time, rather than displaying the last known numbers. An *availability epoch* restarts when the endpoint becomes unavailable or when the backend's counters reset, which clears the reporting window so averages never mix data across a restart.
+
+**Supported backends and metric mappings.** vLLM, Halogen/llama.cpp, and Radiance endpoints are sampled. The sampler reads the backend's Prometheus exposition at `<endpoint><runtime_metrics.path>` (default `/metrics`) and maps counters as follows:
+
+| Signal | vLLM | Halogen / llama.cpp | Radiance |
+|--------|------|---------------------|----------|
+| Generation throughput | `vllm:generation_tokens_total` / `vllm:request_decode_time_seconds_sum` | `llamacpp:tokens_predicted_total` / `llamacpp:tokens_predicted_seconds_total` | `radiance:decode_tokens_total` / `radiance:engine_step_seconds_decode_total` |
+| Prefill throughput | `vllm:request_prefill_kv_computed_tokens_sum` / `vllm:request_prefill_time_seconds_sum` | `llamacpp:prompt_tokens_total` / `llamacpp:prompt_seconds_total` | `radiance:prefill_tokens_total` / `radiance:engine_step_seconds_prefill_total` |
+| Cache hit | `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` | `halogen:prompt_tokens_cached_total` / (`halogen:prompt_tokens_cached_total` + `llamacpp:prompt_tokens_total`) | `vllm:gpu_prefix_cache_hit_rate` gauge (preferred - the series ollametrics canonicalises; `radiance:linear_prefix_cache_hit_rate` fallback) |
+| KV-cache usage | `vllm:kv_cache_usage_ratio` (or `vllm:kv_cache_usage_perc` / `vllm:gpu_cache_usage_perc`) | `llamacpp:kv_cache_usage_ratio` | `vllm:kv_cache_usage_*` (compat names) |
+| Queue depth | — | — | `radiance:http_queue_depth` |
+| Requests running | — | — | `vllm:num_requests_running` |
+| Speculative acceptance | — | — | `radiance:draft_acceptance_ratio` |
+
+Radiance throughput counters are engine-wide batch aggregates summed across all concurrent streams, not per-stream speed; its rate gauges (`radiance:decode_tokens_per_second`, `radiance:prefill_tokens_per_second`) are used only when the counter pair is absent from the exposition.
+
+Throughput and cache-hit rates require counter movement between two samples, so the first sample after enabling (or after an availability-epoch reset) provides only the current KV-cache usage.
+
+**Adding an engine dialect.** All backend-specific knowledge lives in
+`internal/app/handlers/runtime_dialect`: one file registering a `Dialect`
+(series-name projection, the columns that backend can fill, and whether its
+throughput is an engine-wide aggregate). The sampler, the runtime-metrics
+payload and the dashboard's column manifest read the registry, so a new
+dialect needs no sampler, handler or dashboard edits - a test-registered
+fake dialect is proven end to end by `runtime_metrics_fake_dialect_test.go`.
+Dialects may use the shared unit vocabulary (`tok_s`, `percent`, `count`,
+`ms`).
 
 #### Path Preservation
 
@@ -675,6 +753,63 @@ model_aliases:
 !!! note
     Alias names take priority over standard model routing. If no endpoints are found for the alias, Olla falls back to standard routing using the alias name as a regular model name, honouring the configured routing strategy. Under `strict` (the default) an alias whose targets are all unavailable is rejected (`404`/`503`), not proxied to a compatible-but-wrong backend. See [Model Aliases](../concepts/model-aliases.md) for details.
 
+## Model Capabilities Configuration
+
+Declare what specific model ids can do, for engines that advertise nothing themselves.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `model_capabilities` | map[string][]string | `nil` | Map of model id -> capability names stamped onto that model |
+
+Some engines publish no capability list at all: halogen-flash-server reports vision only in
+`/health`, never in `/v1/models`. `model_capabilities` is the operator's truth for those engines.
+It is applied during discovery to **exactly matching ids that are currently live** on that
+endpoint. An entry for a model that is not resident is inert until it is, and nothing is stamped
+on a model that is not in the endpoint's live list, so a stale entry cannot make a blind endpoint
+look capable.
+
+Valid capability names: `vision`, `audio-transcription`, `audio-speech`.
+
+```yaml
+model_capabilities:
+  "halogen-flash:latest":
+    - vision
+```
+
+!!! error "Boot-validated, not warned"
+    An empty model id, an empty capability list, or any name outside the three above stops the
+    boot: a typo must not silently ship a blind endpoint. The valid-name set is held in lockstep
+    with `discovery.canonicalCapabilityFlags`, pinned by a unit test.
+
+## System Health Configuration
+
+Controls how the overall system status shown on the dashboard (`/internal/status`) is computed. Two independent modes exist:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `health.mode` | string | `host` | `host` (the endpoint fleet, the historical behaviour) or `model` (a configured list of models/aliases) |
+| `health.models` | []string | `nil` | In `model` mode, the models/aliases that define the system. A model is healthy when at least one endpoint hosting it is healthy |
+| `health.success_rate.critical_below` | number | `90` | Success-rate percentage below which the verdict escalates to `critical` |
+| `health.success_rate.degraded_below` | number | `95` | Success-rate percentage below which the verdict escalates to `degraded` |
+
+In `model` mode the verdict is: every configured model healthy → `healthy`; some → `degraded`; none → `critical`. A success-rate leg scoped to the configured models' own traffic is combined with that, taking the worse of the two. The success-rate thresholds apply in both modes and default to `90`/`95`, so a no-config startup is unchanged.
+
+Example:
+
+```yaml
+health:
+  mode: model
+  models:
+    - llama3:8b
+    - qwen2.5:7b
+  success_rate:
+    critical_below: 90
+    degraded_below: 95
+```
+
+!!! note
+    In `model` mode, a configured name that is a `model_aliases` key is expanded to its actual models before the health test and the success-rate aggregation. If no configured model resolves to any endpoint (for example a fresh boot before model discovery has run), Olla falls back to the `host` verdict rather than reporting a spurious `critical`; the response's `health_mode` field reflects the mode that actually produced the verdict.
+
 ## Routing Response Headers
 
 Routing decisions are exposed via response headers:
@@ -834,6 +969,92 @@ When enabled, displays:
 - Goroutine counts
 - Runtime information
 
+## Dashboard Access Control
+
+The embedded dashboard (`/internal/ui/`) is gated by a network-layer policy:
+every request must come from an allowlisted source IP **and** carry an
+allowlisted Host header. IP-literal Hosts are accepted unconditionally.
+
+```yaml
+dashboard:
+  enabled: true
+  gate_internal_api: false
+  access_policy:
+    allowed_cidrs:
+      - "127.0.0.0/8"
+    allowed_hosts:
+      - "localhost"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `dashboard.enabled` | `true` | Registers the `/internal/ui/*` subtree at all. When false the routes do not exist (404), they are not 403'd. |
+| `dashboard.access_policy.allowed_cidrs` | loopback | Source-IP allowlist for the dashboard. An unparseable/absent list is deny-all (fail closed). |
+| `dashboard.access_policy.allowed_hosts` | `["localhost"]` | Host-header allowlist for non-IP Hosts; IP-literal Hosts are auto-accepted. |
+| `dashboard.gate_internal_api` | `false` | **Wired:** extends the *same* policy over the operational API - `/internal/status` (incl. `/endpoints` and `/models`), `/internal/metrics`, `/internal/stats/*`, `/internal/process` and `/version` - so the dashboard, its data endpoints, Prometheus scrapes and the status API share one perimeter. `/internal/health` is deliberately exempt: load balancers and container probes answer from addresses no operator maintains in an allowlist. Off by default because enabling it 403s monitoring scrapes and status polls from hosts the policy rejects; set it only after allowlisting those sources. The startup log names the effective state when the knob is set. |
+
+`/olla/*` proxy routes are never affected - the policy protects the
+operational surface, not inference traffic.
+
+## Dashboard Metric Source
+
+The admin dashboard's engine-runtime tiles (throughput, cache hit rate, KV
+utilisation, queue depth, speculative acceptance) can be fed from two
+backends. Routing truth (health, models, traffic) always comes from olla
+itself; only these tiles move.
+
+```yaml
+metrics_source:
+  mode: influx            # "" or "sampler" (default) | "influx"
+  influx:
+    url: http://influxdb:8086      # docker-internal DNS; host-published ports are NOT supported
+    org: grafana_org_name
+    token_env: INFLUX_TOKEN        # NAME of the env var holding the API token
+    bucket: llm/metrics            # runtime + power series (ollametrics)
+    costs_bucket: llm/costs        # cost rollups (default: bucket)
+    stale_after: 60s               # tile staleness threshold on sample age
+    token_lookback: 180d           # lifetime-tokens column window (default 180d = llm/metrics retention)
+    power_attribution:             # olla endpoint -> power_target_id measuring its box
+      halogen-395: plug-395
+      radiance-qfn: plug-box
+    gpu_endpoints: [radiance-gpus, radiance-gpus-128]  # Influx endpoint tags carrying GPU device series
+```
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `sampler`: olla scrapes each endpoint's `/metrics` itself (the `runtime_metrics` blocks per endpoint). `influx`: read the canonical `llm_runtime` series written by the ollametrics stack, so dashboard and Grafana show one truth. |
+| `influx.token_env` | The token is referenced by environment-variable name; it never lives in the YAML. Missing variable at startup logs an error and keeps the sampler - the gateway never fails to boot over metrics plumbing. |
+| `influx.power_attribution` | Maps endpoints to the meter measuring them; enables the dashboard Power section. Power is attributed per meter, never guessed from a device list. |
+| `influx.gpu_endpoints` | List of endpoint tags of the GPU device targets in Influx (one per GPU exporter node); empty disables the dashboard GPU section. Rows group by endpoint+device because device tags collide across boxes. |
+| `influx.stale_after` | Seconds after which tiles render stale when the newest point for an endpoint is older (samples older than 15 minutes disappear entirely). |
+| `influx.token_lookback` | Window of the Endpoints page's **Tokens (lifetime)** column: per endpoint, the integral of the engine token counters (`llm/metrics`, `llm_runtime`, `generation_tokens_total` + `prompt_tokens_total`) over this window. Default `180d` = the runtime bucket's retention, so the column is retention-bounded, not literally infinite. The integral runs per UTC calendar day - `difference(nonNegative: true)` over the FULL tag identity, so an engine restart that resets a counter (or re-registers tags) contributes 0 for that step, never a negative delta - which is why a cumulative counter can answer "ever": a raw counter reading resets on every restart, a daily integral does not. Closed days are computed once and cached permanently; the current day refreshes at most once a minute; a cold start backfills the older days lazily (one day window per cycle), so the number grows into place. Deliberately NOT the cost rollups (`llm_endpoint_cost_v3`): those are a downstream derivation, and a dropped or incomplete cost interval silently shrinks the total (measured ~9% under the true counter integral over 24h) - the counter is the direct authority. A day whose query fails is skipped, so the number is then a disclosed best-effort LOWER bound. Rows are per endpoint id: an endpoint rename is not aliased (pre-rename rows stay under the old id and are not credited to the current one). Endpoints with no counter rows in the window (comfyui/voice endpoints export none) render a dash, never a fake 0. |
+
+In `influx` mode the in-process sampler is not started, the Cost and GPU
+dashboard sections become available (they only exist in that backend), and
+the runtime payload additionally carries `source: "ollametrics"` plus
+`source_age_s` so consumers can see where each number came from and how old
+it is.
+
+### Dashboard Polling
+
+The embedded dashboard polls four stores on fixed default cadences. Each can
+be overridden; the values are published on `/internal/ui/config.json` and
+applied live (the next tick already uses the new cadence):
+
+```yaml
+dashboard:
+  polling:
+    overview_interval: 5s     # status/health poll (default 5s)
+    endpoints_interval: 5s    # endpoints + runtime metrics poll (default 5s)
+    models_interval: 15s      # models poll (default 15s)
+    observe_interval: 10s     # power/cost/GPU rollups (default 10s)
+```
+
+Omit any key to keep its default. These are advisory client poll intervals,
+not server-side load limits: the `observe` polls are Influx rollup queries,
+so a much slower cadence is reasonable on busy deployments.
+
+
 ## Environment Variables
 
 Only the variables listed below are recognised. They are each hand-mapped in `internal/config/config.go`; arbitrary `OLLA_*` names are **not** auto-derived from YAML paths. Anything you set that isn't in this list will be silently ignored.
@@ -888,11 +1109,19 @@ These control startup behaviour and are read before the YAML config is loaded.
 
 ### Proxy
 
+**Validation notes:** env values that parse are validated by the same boot `Validate()` as YAML; unparseable duration/int values are silently ignored (the house pattern for every `OLLA_*` duration/int knob - the YAML equivalent fails boot). The `load_probe` constraints below are enforced only while `load_probe.enabled` is true - validation skips the whole block when it is disabled.
+
 | Variable | Maps to | Notes |
 |---|---|---|
 | `OLLA_PROXY_ENGINE` | `proxy.engine` | `olla` (default) or `sherpa`. |
 | `OLLA_PROXY_PROFILE` | `proxy.profile` | `auto`, `streaming`, `standard`. |
-| `OLLA_PROXY_LOAD_BALANCER` | `proxy.load_balancer` | `least-connections` (default), `priority`, `round-robin`. |
+| `OLLA_PROXY_LOAD_BALANCER` | `proxy.load_balancer` | `least-connections` (default), `priority`, `round-robin`, `least-load`. |
+| `OLLA_PROXY_BUSY_QUEUE_DEPTH` | `proxy.busy_queue_depth` | integer >= 0 (0 = off fleet-wide). Fleet default only - per-endpoint `busy_queue_depth` overrides it and has no env form (endpoints are configured in YAML). |
+| `OLLA_PROXY_LOAD_PROBE_ENABLED` | `proxy.load_probe.enabled` | bool. |
+| `OLLA_PROXY_LOAD_PROBE_TIMEOUT` | `proxy.load_probe.timeout` | Go duration, > 0. |
+| `OLLA_PROXY_LOAD_PROBE_FAN_OUT_BUDGET` | `proxy.load_probe.fan_out_budget` | Go duration, > 0. |
+| `OLLA_PROXY_LOAD_PROBE_HEALTH_PATH` | `proxy.load_probe.health_path` | non-empty path starting with `/`. |
+| `OLLA_PROXY_LOAD_PROBE_ACTIVE_FIELD` | `proxy.load_probe.active_field` | non-empty JSON field name. |
 | `OLLA_PROXY_RESPONSE_TIMEOUT` | `proxy.response_timeout` | Go duration string. |
 | `OLLA_PROXY_READ_TIMEOUT` | `proxy.read_timeout` | Go duration string. |
 | `OLLA_PROXY_RESPONSE_HEADER_TIMEOUT` | `proxy.response_header_timeout` | Go duration string. Max wait for a backend's first response header. |
