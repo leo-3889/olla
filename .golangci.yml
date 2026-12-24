@@ -64,6 +64,7 @@ linters:
         - G304  # file inclusion via variable — expected for config/profile loaders
         - G703  # path traversal via taint — expected for config/profile loaders
         - G704  # SSRF via taint — expected for a proxy that forwards requests by design
+        - G101  # "token" in a const NAME — the tokenDayLayout date layout is not a credential
     govet:
       enable:
         - shadow
@@ -114,6 +115,13 @@ linters:
     paths:
       - doc
     rules:
+      # The error envelope's discriminator is the literal value "error" in JSON
+      # this package both writes and reads back. Naming it would add indirection
+      # to three call sites and remove no magic string, the same reasoning behind
+      # min-occurrences above.
+      - linters:
+          - goconst
+        text: 'string `error` has \d+ occurrences'
       - path: '(.+)(_test\.go|_test_helpers\.go)'
         linters:
           - gocognit
