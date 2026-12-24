@@ -46,6 +46,13 @@ func TestEndpointsStatusHandler_ETag304OnMatch(t *testing.T) {
 	t.Parallel()
 
 	app := seedWireShapeApp(t)
+	// Warm the requests-window ring: the first cycle seeds it, every
+	// cycle after carries a stable window (stats are frozen here), so
+	// the compared pair below both see the windowed payload shape.
+	{
+		warm := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
+		app.endpointsStatusHandler(httptest.NewRecorder(), warm)
+	}
 
 	req1 := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
 	w1 := httptest.NewRecorder()
@@ -217,9 +224,14 @@ func TestStatusResponse_ETagStableAcrossRelativeTimeChurn(t *testing.T) {
 func TestEndpointStatusResponse_ETagStableAcrossRelativeTimeChurn(t *testing.T) {
 	t.Parallel()
 
-	checkAt1 := time.Now()
-	nextAt1 := checkAt1.Add(30 * time.Second)
-	syncAt1 := checkAt1.Add(-time.Minute)
+	// Pinned to a fixed instant inside a minute so the 15s tick below can
+	// never straddle a minute boundary: hashMinuteBucket truncates the *At
+	// fields to UTC minutes, and the point of THIS test is intra-minute
+	// stability. Boundary behaviour gets its own test below.
+	minute := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	checkAt1 := minute.Add(5 * time.Second)
+	nextAt1 := minute.Add(35 * time.Second)
+	syncAt1 := minute.Add(-30 * time.Second)
 
 	r1 := EndpointStatusResponse{
 		Timestamp:     time.Now(),
@@ -240,14 +252,15 @@ func TestEndpointStatusResponse_ETagStableAcrossRelativeTimeChurn(t *testing.T) 
 		}},
 	}
 
-	// A later health-check tick with no real change: HealthCheckAt/NextCheckAt
-	// advance every 30s (see internal/adapter/health) and LastModelSyncAt
-	// advances on its own periodic sync, none of which the dashboard needs to
-	// invalidate its cache over - this is exactly the campaign-found ETag
-	// churn-under-zero-traffic bug.
-	checkAt2 := checkAt1.Add(30 * time.Second)
-	nextAt2 := checkAt2.Add(30 * time.Second)
-	syncAt2 := syncAt1.Add(time.Minute)
+	// A later health-check tick with no real change, still inside the same
+	// UTC minute: HealthCheckAt/NextCheckAt advance on every 30s probe (see
+	// internal/adapter/health) and LastModelSyncAt on its periodic sync. Raw
+	// hashing churned the ETag twice per minute under zero traffic (the
+	// campaign-found bug); minute-bucket hashing keeps a same-minute tick a
+	// cache hit while a boundary crossing is covered by the test below.
+	checkAt2 := minute.Add(20 * time.Second)
+	nextAt2 := minute.Add(50 * time.Second)
+	syncAt2 := minute.Add(-10 * time.Second)
 
 	r2 := r1
 	r2.Endpoints = append([]EndpointSummary(nil), r1.Endpoints...)
@@ -259,6 +272,54 @@ func TestEndpointStatusResponse_ETagStableAcrossRelativeTimeChurn(t *testing.T) 
 	r2.Endpoints[0].LastModelSyncAt = &syncAt2
 
 	assert.Equal(t, hashEndpointStatusResponse(&r1), hashEndpointStatusResponse(&r2))
+}
+
+// TestEndpointStatusResponse_ETagChangesAcrossMinuteBuckets is the honest half
+// of the minute-bucket contract: the dashboard renders these instants
+// (minute-truncated) in "Last chk / Next chk", so a health-check tick that
+// crosses a minute boundary MUST change the ETag. Without this, a 304 freezes
+// columns that claim to be live.
+func TestEndpointStatusResponse_ETagChangesAcrossMinuteBuckets(t *testing.T) {
+	t.Parallel()
+
+	minute := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	r1 := EndpointStatusResponse{
+		TotalCount:    1,
+		HealthyCount:  1,
+		RoutableCount: 1,
+		Endpoints: []EndpointSummary{{
+			ID:              "abc",
+			Name:            "ep1",
+			Type:            "ollama",
+			Status:          healthyStatus,
+			URL:             "http://localhost:11434",
+			HealthCheckAt:   new(minute.Add(10 * time.Second)),
+			NextCheckAt:     new(minute.Add(40 * time.Second)),
+			LastModelSyncAt: new(minute.Add(-time.Hour)),
+		}},
+	}
+	r2 := r1
+	r2.Endpoints = append([]EndpointSummary(nil), r1.Endpoints...)
+	r2.Endpoints[0].HealthCheckAt = new(minute.Add(time.Minute + 10*time.Second))
+	r2.Endpoints[0].NextCheckAt = new(minute.Add(time.Minute + 40*time.Second))
+
+	assert.NotEqual(t, hashEndpointStatusResponse(&r1), hashEndpointStatusResponse(&r2),
+		"ETag must change when a health-check instant crosses its rendered minute")
+
+	// Sub-minute jitter must NOT change it (same contract as the churn test,
+	// pinned on the second bucket alone).
+	r3 := r1
+	r3.Endpoints = append([]EndpointSummary(nil), r1.Endpoints...)
+	r3.Endpoints[0].NextCheckAt = new(minute.Add(41 * time.Second))
+	assert.Equal(t, hashEndpointStatusResponse(&r1), hashEndpointStatusResponse(&r3),
+		"sub-minute drift inside the same rendered minute must stay a cache hit")
+
+	// nil -> present is a rendered change (column goes from dash to instant).
+	r4 := r1
+	r4.Endpoints = append([]EndpointSummary(nil), r1.Endpoints...)
+	r4.Endpoints[0].LastModelSyncAt = nil
+	assert.NotEqual(t, hashEndpointStatusResponse(&r1), hashEndpointStatusResponse(&r4),
+		"a rendered instant appearing/disappearing must change the ETag")
 }
 
 // TestEndpointStatusResponse_ETagChangesOnStatusFlip guards the inverse of
@@ -375,4 +436,55 @@ func TestEtagMatches_OversizedHeaderShortCircuits(t *testing.T) {
 	huge := `W/"` + strings.Repeat("a", 1<<16) + `"`
 	assert.False(t, etagMatches(huge, cur), "oversized If-None-Match must not match")
 	assert.False(t, etagMatches("", cur), "empty If-None-Match must not match")
+}
+
+// The three token columns are hashed into the endpoints ETag: a change in ANY
+// of them must bust the hash, or the dashboard would cache a stale column on a
+// 304. Each field is flipped in isolation - presence AND value - so a missing
+// hashEtag line for one of them fails.
+func TestEndpointStatusResponse_ETagChangesOnTokenFields(t *testing.T) {
+	t.Parallel()
+
+	base := EndpointStatusResponse{
+		TotalCount:   1,
+		HealthyCount: 1,
+		Endpoints: []EndpointSummary{{
+			ID:     "abc",
+			Name:   "ep1",
+			Status: healthyStatus,
+		}},
+	}
+	gen, genChanged := int64(1000), int64(1001)
+	pre, preChanged := int64(2000), int64(2001)
+	kv, kvChanged := 93.0, 94.0
+
+	cases := []struct {
+		name     string
+		baseline func(*EndpointSummary)
+		changed  func(*EndpointSummary)
+	}{
+		{"generation", func(s *EndpointSummary) { s.GenerationTokens = &gen }, func(s *EndpointSummary) { s.GenerationTokens = &genChanged }},
+		{"prefill", func(s *EndpointSummary) { s.PrefillTokens = &pre }, func(s *EndpointSummary) { s.PrefillTokens = &preChanged }},
+		{"kv reuse", func(s *EndpointSummary) { s.KVCacheReusePercent = &kv }, func(s *EndpointSummary) { s.KVCacheReusePercent = &kvChanged }},
+	}
+	for _, tc := range cases {
+		clone := func() EndpointStatusResponse {
+			r := base
+			r.Endpoints = append([]EndpointSummary(nil), base.Endpoints...)
+			return r
+		}
+		withBase, withChanged := clone(), clone()
+		tc.baseline(&withChanged.Endpoints[0])
+		tc.changed(&withChanged.Endpoints[0])
+
+		assert.NotEqual(t, hashEndpointStatusResponse(&withBase), hashEndpointStatusResponse(&withChanged),
+			"ETag must change when %s changes value", tc.name)
+
+		// Presence alone busts it (nil -> set), which is the sampler->influx
+		// cutover transition.
+		justAppeared := clone()
+		tc.baseline(&justAppeared.Endpoints[0])
+		assert.NotEqual(t, hashEndpointStatusResponse(&withBase), hashEndpointStatusResponse(&justAppeared),
+			"ETag must change when %s first appears", tc.name)
+	}
 }

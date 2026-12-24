@@ -15,6 +15,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/security"
 	"github.com/thushan/olla/internal/adapter/translator"
 	"github.com/thushan/olla/internal/adapter/translator/anthropic"
+	"github.com/thushan/olla/internal/app/handlers/health"
 	"github.com/thushan/olla/internal/app/middleware"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
@@ -152,11 +153,45 @@ type Application struct {
 	// throttles holds every rejection-log throttle the application created, so shutdown
 	// can report the tail of a flood that stopped just before it.
 	throttles *logger.ThrottleSet
-	server    *http.Server
-	errCh     chan error
-	StartTime time.Time
-	// capabilityWarned dedupes the missing-capability WARN per model+capability.
+	// runtimeMetrics serves the engine-runtime tiles of the dashboard and
+	// the Prometheus re-export. It deliberately lives at the handler
+	// boundary: dashboard and Prometheus callers share one cached view, and
+	// no browser ever needs network access to a backend directly. Backed by
+	// the in-process sampler or, with metrics_source.mode=influx, by the
+	// ollametrics InfluxDB reader.
+	runtimeMetrics runtimeMetricsProvider
+	// evaluator computes the overall system status for /internal/status. It is
+	// built from the health config (host or model mode) so the handler stays a
+	// thin dispatcher over the verdict.
+	evaluator health.Evaluator
+	// stickyStatsFn is non-nil when sticky sessions are enabled. Stored as a
+	// closure so the handler layer does not need to import the balancer package.
+	// observe serves power/cost/GPU data for the dashboard; non-nil only
+	// in influx mode (only that backend holds the data).
+	observe       *observeCollector
+	server        *http.Server
+	errCh         chan error
+	StartTime     time.Time
+	requestsRings map[string][]requestsRingSample
+	// capabilityWarned suppresses repeated "No models found with required
+	// capabilities" warnings. The strict pre-filter verdict is a static
+	// property of registry metadata, so per-request repeats are pure noise
+	// (239 WARN/30min measured on the live fleet 2026-10-16). First
+	// occurrence per model+capabilities key logs; later ones are silent.
 	capabilityWarned sync.Map
+	// metricsSourceMode is the EFFECTIVE metrics backend (influx intent can
+	// fall back to sampler at boot); surfaced through config.json so the UI
+	// never advertises influx sections the process is not serving.
+	metricsSourceMode string
+	// requestsRings powers the Endpoints table's windowed Requests column:
+	// endpoint URL -> the {at, totalRequests} samples of the last
+	// requestsWindow, appended on every /internal/status/endpoints
+	// poll (the ~10s dashboard cycle) where the collector stats are read.
+	// The served number is the counter DELTA over the window; a counter
+	// decrease is a process restart (repo convention: countersReset /
+	// Flux difference(nonNegative:true)), and a window crossing one serves
+	// ABSENT - never a clamped number.
+	requestsRingsMu sync.Mutex
 }
 
 // NewApplication creates a new Application instance with all required dependencies
@@ -249,7 +284,7 @@ func NewApplication(
 	// The Factory.GetAnthropicSupport method provides the required functionality
 	profileLookup := profileFactory
 
-	return &Application{
+	app := &Application{
 		Config:             cfg,
 		logger:             logger,
 		proxyService:       proxyService,
@@ -268,10 +303,13 @@ func NewApplication(
 		aliasResolver:      aliasResolver,
 		rejectLog:          newRejectLogs(logger, throttles),
 		throttles:          throttles,
+		evaluator:          health.NewEvaluator(&cfg.Health),
 		server:             server,
 		errCh:              make(chan error, 1),
 		StartTime:          time.Now(),
-	}, nil
+	}
+	app.runtimeMetrics, app.observe, app.metricsSourceMode = newRuntimeMetricsSource(ctx, cfg, repository, logger)
+	return app, nil
 }
 
 // GetRouteRegistry returns the route registry for wiring up routes

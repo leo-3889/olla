@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/thushan/olla/internal/adapter/balancer"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
@@ -51,6 +52,7 @@ func TestEndpointsStatusHandler_AdditiveFields(t *testing.T) {
 				MinLatency:         30,
 				MaxLatency:         400,
 				AverageLatency:     150,
+				TotalBytes:         1536,
 			},
 		},
 		connectionStats: map[string]int64{
@@ -85,6 +87,7 @@ func TestEndpointsStatusHandler_AdditiveFields(t *testing.T) {
 	assert.Equal(t, int64(150), *busy.AvgLatencyMs)
 	assert.Equal(t, int64(2), busy.ActiveConnections)
 	assert.Equal(t, "http://localhost:11434", busy.URL)
+	assert.Equal(t, "1.50 KB", busy.Traffic, "traffic must surface the endpoint byte counter (in + out)")
 	assert.NotNil(t, busy.HealthCheckAt)
 	assert.NotNil(t, busy.NextCheckAt)
 
@@ -93,6 +96,9 @@ func TestEndpointsStatusHandler_AdditiveFields(t *testing.T) {
 	assert.Equal(t, int64(0), idle.MaxLatencyMs, "max_latency_ms zero-value for no traffic (A3 convention)")
 	assert.Nil(t, idle.AvgLatencyMs, "avg_latency_ms must be omitted for no traffic")
 	assert.Equal(t, int64(0), idle.ActiveConnections)
+	// No stats => the Go zero value, NOT a fabricated "0 B": the dashboard
+	// renders the dash from the empty string (|| convention).
+	assert.Equal(t, "", idle.Traffic, "no-stats endpoint must emit the empty traffic zero value")
 }
 
 // The sanitised URL field must not echo userinfo or query strings even when
@@ -362,6 +368,228 @@ func TestBuildUnifiedEndpoints_TieBreakerDeterministicOnCollidingDisplayURL(t *t
 			firstWinner = winner
 		} else {
 			assert.Equal(t, firstWinner, winner, "the same endpoint must sort first regardless of input order (map-iteration order varies across polls)")
+		}
+	}
+}
+
+// system.sticky mirrors GET /internal/stats/sticky (same shape): the payload
+// always carries a branchable "enabled" flag - the stable enabled:false
+// shape when sticky sessions are off, the full stats snapshot when the
+// wrapper is wired. Callers branch on .enabled, never on presence.
+func TestStatusHandler_SystemStickyBlock(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/internal/status", nil)
+
+	off := buildSystemStatusApp(t, allHealthyEndpoints(), ports.ProxyStats{})
+	w := httptest.NewRecorder()
+	off.statusHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var raw map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&raw))
+	sys, _ := raw["system"].(map[string]any)
+	require.NotNil(t, sys)
+	sticky, ok := sys["sticky"].(map[string]any)
+	require.True(t, ok, "system.sticky must be present as an object")
+	assert.Equal(t, false, sticky["enabled"], "disabled sticky must render the enabled:false shape")
+
+	on := buildSystemStatusApp(t, allHealthyEndpoints(), ports.ProxyStats{})
+	on.stickyStatsFn = func() *balancer.StickyStats {
+		return &balancer.StickyStats{Enabled: true, ActiveSessions: 3, Hits: 9, Misses: 2}
+	}
+	w2 := httptest.NewRecorder()
+	on.statusHandler(w2, req)
+	require.Equal(t, http.StatusOK, w2.Code)
+	var raw2 map[string]any
+	require.NoError(t, json.NewDecoder(w2.Body).Decode(&raw2))
+	sys2, _ := raw2["system"].(map[string]any)
+	sticky2, ok := sys2["sticky"].(map[string]any)
+	require.True(t, ok, "system.sticky must be present as an object")
+	assert.Equal(t, true, sticky2["enabled"])
+	assert.Equal(t, float64(3), sticky2["active_sessions"])
+	assert.Equal(t, float64(9), sticky2["hits"])
+	assert.Equal(t, float64(2), sticky2["misses"])
+}
+
+// stubLifetimeProvider is the minimal runtimeMetricsProvider for the payload
+// contract: no runtime envelope, fixed per-field lifetime sums and a KV-reuse
+// verdict.
+type stubLifetimeProvider struct {
+	gen     map[string]int64
+	prefill map[string]int64
+	kv      map[string]float64
+	basis   map[string]string
+}
+
+func (stubLifetimeProvider) Snapshot(*domain.Endpoint) *EndpointRuntimeMetrics { return nil }
+
+func (s stubLifetimeProvider) LifetimeGeneration(name string) (int64, bool) {
+	v, ok := s.gen[name]
+	return v, ok
+}
+
+func (s stubLifetimeProvider) LifetimePrefill(name string) (int64, bool) {
+	v, ok := s.prefill[name]
+	return v, ok
+}
+
+func (s stubLifetimeProvider) KVCacheReusePercent(name string) (float64, bool) {
+	v, ok := s.kv[name]
+	return v, ok
+}
+
+func (s stubLifetimeProvider) KVCacheReuseBasis(name string) string {
+	return s.basis[name]
+}
+
+func (s stubLifetimeProvider) LifetimeTokensPartial() bool { return false }
+
+// Payload contract: the three token columns ride on the endpoint entry ONLY
+// when the provider knows them; sampler mode / a field with no counter rows /
+// an engine with neither KV-reuse signal all leave the JSON key ABSENT
+// (omitempty) - the UI renders a dash, never a fabricated 0.
+// S5: the Requests column is the WINDOW DELTA of the lifetime gateway
+// counter (the ~10s status poll is the sampling cycle). A counter DECREASE
+// is a process restart (repo convention: countersReset / Flux
+// difference(nonNegative:true)) => the window serves ABSENT, never a
+// clamped number, and resumes once enough post-reset samples accumulate.
+func TestEndpointsStatusHandler_RequestsWindow(t *testing.T) {
+	ep := &domain.Endpoint{Name: "metered", Type: "openai-compatible", URLString: "http://metered:8000", Status: domain.StatusHealthy, Priority: 1}
+	stats := &mockStatusStatsCollector{endpointStats: map[string]ports.EndpointStats{
+		"http://metered:8000": {Name: "metered", URL: "http://metered:8000", TotalRequests: 10, SuccessfulRequests: 10},
+	}}
+	app := &Application{
+		repository:     &mockStatusEndpointRepository{endpoints: []*domain.Endpoint{ep}},
+		statsCollector: stats,
+		modelRegistry:  &mockStatusModelRegistry{},
+	}
+	get := func() map[string]any {
+		shape := jsonShape(t, doStatus(t, app, "/internal/status/endpoints"))
+		list, _ := shape["endpoints"].([]any)
+		require.NotEmpty(t, list)
+		return list[0].(map[string]any)
+	}
+
+	first := get()
+	_, hasWindow := first["requests_window"]
+	assert.False(t, hasWindow, "one sample cannot cover a window: absent, not 0")
+
+	stats.endpointStats["http://metered:8000"] = ports.EndpointStats{Name: "metered", URL: "http://metered:8000", TotalRequests: 14, SuccessfulRequests: 14}
+	second := get()
+	require.Contains(t, second, "requests_window")
+	assert.Equal(t, float64(4), second["requests_window"], "the delta over the window, not the lifetime counter (14)")
+	assert.Greater(t, second["requests_window_ms"], float64(0), "the span the delta covers")
+
+	// Gateway restart: the counter goes DOWN. The window crosses the reset:
+	// ABSENT (the UI dashes it), never a clamped 0.
+	stats.endpointStats["http://metered:8000"] = ports.EndpointStats{Name: "metered", URL: "http://metered:8000", TotalRequests: 1, SuccessfulRequests: 1}
+	third := get()
+	_, hasWindow = third["requests_window"]
+	assert.False(t, hasWindow, "a window crossing a counter reset serves ABSENT")
+	assert.Equal(t, float64(1), third["request_count"], "the lifetime counter stays truthful on its own key")
+
+	// Post-reset samples accumulate a clean window: the delta resumes.
+	stats.endpointStats["http://metered:8000"] = ports.EndpointStats{Name: "metered", URL: "http://metered:8000", TotalRequests: 3, SuccessfulRequests: 3}
+	fourth := get()
+	require.Contains(t, fourth, "requests_window")
+	assert.Equal(t, float64(2), fourth["requests_window"], "post-reset delta only")
+}
+
+// T3: the lower-bound flag rides the payload exactly where the token sums
+// are served, so the cell tooltip can say "lower bound".
+func TestEndpointsStatusHandler_TokenPartialFlag(t *testing.T) {
+	endpoints := []*domain.Endpoint{
+		{Name: "metered", Type: "openai-compatible", URLString: "http://metered:8000", Status: domain.StatusHealthy, Priority: 1},
+		{Name: "unmetered", Type: "openai-compatible", URLString: "http://unmetered:8000", Status: domain.StatusHealthy, Priority: 1},
+	}
+	app := &Application{
+		repository:     &mockStatusEndpointRepository{endpoints: endpoints},
+		statsCollector: &mockStatusStatsCollector{},
+		modelRegistry:  &mockStatusModelRegistry{},
+		runtimeMetrics: partialLifetimeProvider{stubLifetimeProvider{
+			gen:     map[string]int64{"metered": 1000},
+			prefill: map[string]int64{"metered": 2000},
+			basis:   map[string]string{},
+		}},
+	}
+	shape := jsonShape(t, doStatus(t, app, "/internal/status/endpoints"))
+	byName := map[string]map[string]any{}
+	for _, e := range shape["endpoints"].([]any) {
+		m := e.(map[string]any)
+		byName[m["name"].(string)] = m
+	}
+	assert.Equal(t, true, byName["metered"]["generation_tokens_partial"])
+	assert.Equal(t, true, byName["metered"]["prefill_tokens_partial"])
+	_, genKey := byName["unmetered"]["generation_tokens_partial"]
+	assert.False(t, genKey, "the flag rides only where a sum is served")
+}
+
+// partialLifetimeProvider is stubLifetimeProvider with a disclosed lower
+// bound on the token sums.
+type partialLifetimeProvider struct{ stubLifetimeProvider }
+
+func (partialLifetimeProvider) LifetimeTokensPartial() bool { return true }
+
+func TestEndpointsStatusHandler_LifetimeTokenFields(t *testing.T) {
+	endpoints := []*domain.Endpoint{
+		{Name: "metered", Type: "openai-compatible", URLString: "http://metered:8000", Status: domain.StatusHealthy, Priority: 1},
+		{Name: "unmetered", Type: "openai-compatible", URLString: "http://unmetered:8000", Status: domain.StatusHealthy, Priority: 1},
+	}
+	app := &Application{
+		repository:     &mockStatusEndpointRepository{endpoints: endpoints},
+		statsCollector: &mockStatusStatsCollector{},
+		modelRegistry:  &mockStatusModelRegistry{},
+		runtimeMetrics: stubLifetimeProvider{
+			gen:     map[string]int64{"metered": 2192454947},
+			prefill: map[string]int64{"metered": 3000000000},
+			kv:      map[string]float64{"metered": 93.4},
+			basis:   map[string]string{"metered": kvReuseBasisGauge},
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/internal/status/endpoints", nil)
+	w := httptest.NewRecorder()
+	app.endpointsStatusHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var raw struct {
+		Endpoints []map[string]any `json:"endpoints"`
+	}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&raw))
+	require.Len(t, raw.Endpoints, 2)
+	byName := map[string]map[string]any{}
+	for _, e := range raw.Endpoints {
+		byName[e["name"].(string)] = e
+	}
+	assert.Equal(t, float64(2192454947), byName["metered"]["generation_tokens"], "exact generation sum as a JSON number")
+	assert.Equal(t, float64(3000000000), byName["metered"]["prefill_tokens"], "prefill is its own number, not folded into generation")
+	assert.InDelta(t, 93.4, byName["metered"]["kv_cache_reuse_percent"], 1e-9, "the KV-reuse basis as a percentage")
+	assert.Equal(t, kvReuseBasisGauge, byName["metered"]["kv_cache_reuse_basis"],
+		"the basis travels with the percent: the two per-engine bases are not comparable")
+	for _, key := range []string{"generation_tokens", "prefill_tokens", "kv_cache_reuse_percent", "kv_cache_reuse_basis"} {
+		_, present := byName["unmetered"][key]
+		assert.False(t, present, "no basis for %s => the key is absent (UI dash), never a fake 0", key)
+	}
+	_, present := byName["metered"]["total_tokens"]
+	assert.False(t, present, "the single combined lifetime key is gone")
+
+	// Sampler mode: the provider answers "not known" for every endpoint and
+	// every field, so the payload carries NO token key anywhere.
+	samplerApp := &Application{
+		repository:     &mockStatusEndpointRepository{endpoints: endpoints},
+		statsCollector: &mockStatusStatsCollector{},
+		modelRegistry:  &mockStatusModelRegistry{},
+		runtimeMetrics: newEndpointRuntimeMetricsSampler(&mockStatusEndpointRepository{endpoints: endpoints}, nil),
+	}
+	w2 := httptest.NewRecorder()
+	samplerApp.endpointsStatusHandler(w2, req)
+	require.Equal(t, http.StatusOK, w2.Code)
+	var raw2 struct {
+		Endpoints []map[string]any `json:"endpoints"`
+	}
+	require.NoError(t, json.NewDecoder(w2.Body).Decode(&raw2))
+	require.Len(t, raw2.Endpoints, 2)
+	for _, e := range raw2.Endpoints {
+		for _, key := range []string{"generation_tokens", "prefill_tokens", "kv_cache_reuse_percent", "kv_cache_reuse_basis"} {
+			_, present := e[key]
+			assert.False(t, present, "sampler mode must omit %s entirely", key)
 		}
 	}
 }

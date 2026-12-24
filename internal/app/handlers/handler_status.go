@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thushan/olla/internal/app/handlers/health"
 	"github.com/thushan/olla/internal/core/constants"
 	"github.com/thushan/olla/internal/version"
 
@@ -40,26 +41,41 @@ type SystemSummary struct {
 	// start so the dashboard can compute a live uptime between polls without
 	// refetching. Not omitempty: always known once the process is up. Sits
 	// alongside the existing relative uptime string.
-	StartTime          time.Time `json:"start_time"`
-	Status             string    `json:"status"`
-	EndpointsUp        string    `json:"endpoints_up"`
-	SuccessRate        string    `json:"success_rate"`
-	AvgLatency         string    `json:"avg_latency"`
-	TotalTraffic       string    `json:"total_traffic"`
-	UptimeHuman        string    `json:"uptime"`
-	Version            string    `json:"version"`
-	Commit             string    `json:"commit"`
-	ActiveConnections  int64     `json:"active_connections"`
-	SecurityViolations int64     `json:"security_violations"`
-	TotalRequests      int64     `json:"total_requests"`
-	TotalFailures      int64     `json:"total_failures"`
+	StartTime    time.Time `json:"start_time"`
+	Status       string    `json:"status"`
+	EndpointsUp  string    `json:"endpoints_up"`
+	SuccessRate  string    `json:"success_rate"`
+	AvgLatency   string    `json:"avg_latency"`
+	TotalTraffic string    `json:"total_traffic"`
+	// Sticky mirrors GET /internal/stats/sticky (same shape, branch on
+	// .enabled) so the dashboard sees pinning activity without a 6th poll.
+	Sticky      any    `json:"sticky"`
+	UptimeHuman string `json:"uptime"`
+	Version     string `json:"version"`
+	Commit      string `json:"commit"`
+	// HealthMode is the computation that produced Status: "host" (the endpoint
+	// fleet, the historical behaviour) or "model" (a configured list of
+	// models/aliases). Always present so clients can tell which verdict they are
+	// looking at.
+	HealthMode string `json:"health_mode"`
+	// Models is the per-model breakdown in model mode. Omitted (nil) in host
+	// mode so the payload is unchanged for the default configuration.
+	Models             []health.ModelHealthEntry `json:"models,omitempty"`
+	ActiveConnections  int64                     `json:"active_connections"`
+	SecurityViolations int64                     `json:"security_violations"`
+	TotalRequests      int64                     `json:"total_requests"`
+	TotalFailures      int64                     `json:"total_failures"`
 	// HasTraffic lets the dashboard branch on the no-traffic state without
-	// parsing SuccessRate. Always present (not omitempty): it is derivable from
-	// TotalRequests, which is itself always emitted, so every payload carries
-	// an explicit true/false. SuccessRate becomes "N/A" when this is false,
-	// mirroring the endpoint-level convention in handler_status_endpoints.go;
-	// previously it reported "0%" on a healthy fresh boot, which coupled with
-	// the legacy status threshold produced a misleading "critical" verdict.
+	// parsing SuccessRate. Always present (not omitempty). In host mode - and
+	// in model mode while the model verdict has no signal yet - it is exactly
+	// TotalRequests > 0. In model mode with a live model-scoped verdict it
+	// instead reflects the CONFIGURED MODELS' own traffic, so it can be false
+	// while TotalRequests (proxy-wide) is non-zero: it is NOT derivable from
+	// TotalRequests in that mode. SuccessRate becomes "N/A" when this is
+	// false, mirroring the endpoint-level convention in
+	// handler_status_endpoints.go; previously it reported "0%" on a healthy
+	// fresh boot, which coupled with the legacy status threshold produced a
+	// misleading "critical" verdict.
 	HasTraffic bool `json:"has_traffic"`
 }
 
@@ -70,19 +86,20 @@ type ProxySummary struct {
 }
 
 type EndpointResponse struct {
-	AvgLatencyMs  *int64                 `json:"avg_latency_ms,omitempty"`
-	NextCheckAt   *time.Time             `json:"next_check_at,omitempty"`
-	HealthCheckAt *time.Time             `json:"health_check_at,omitempty"`
-	Models        EndpointModelsResponse `json:"models"`
-	Name          string                 `json:"name"`
-	Status        string                 `json:"status"`
-	SuccessRate   string                 `json:"success_rate"`
-	AvgLatency    string                 `json:"avg_latency"`
-	Traffic       string                 `json:"traffic"`
-	LastCheck     string                 `json:"last_check"`
-	NextCheck     string                 `json:"next_check"`
-	Issues        string                 `json:"issues"`
-	URL           string                 `json:"url"`
+	RuntimeMetrics *EndpointRuntimeMetrics `json:"runtime_metrics,omitempty"`
+	AvgLatencyMs   *int64                  `json:"avg_latency_ms,omitempty"`
+	NextCheckAt    *time.Time              `json:"next_check_at,omitempty"`
+	HealthCheckAt  *time.Time              `json:"health_check_at,omitempty"`
+	Models         EndpointModelsResponse  `json:"models"`
+	Name           string                  `json:"name"`
+	Status         string                  `json:"status"`
+	SuccessRate    string                  `json:"success_rate"`
+	AvgLatency     string                  `json:"avg_latency"`
+	Traffic        string                  `json:"traffic"`
+	LastCheck      string                  `json:"last_check"`
+	NextCheck      string                  `json:"next_check"`
+	Issues         string                  `json:"issues"`
+	URL            string                  `json:"url"`
 	// ID is a stable, opaque identifier derived from the SANITISED endpoint
 	// URL via buildEndpointIDs; see handler_status_endpoints.go.
 	ID          string `json:"id"`
@@ -111,6 +128,12 @@ type SecurityViolation struct {
 	RateLimits int64 `json:"rate_limits"`
 	SizeLimits int64 `json:"size_limits"`
 }
+
+// Field order is the packed order `make align-check` verifies: the slice and
+// time.Time sit after the composite summaries, keeping the GC scan window at
+// 312 pointer bytes instead of 336. encoding/json emits keys in this order, so
+// the payload's KEY ORDER changes (consumers parse by name; the status ETag
+// rotates once on the deploy, then is stable).
 type StatusResponse struct {
 	Timestamp time.Time          `json:"timestamp"`
 	Proxy     ProxySummary       `json:"proxy"`
@@ -123,10 +146,14 @@ type statusSnapshot struct {
 	endpointStats   map[string]ports.EndpointStats
 	connectionStats map[string]int64
 	endpointModels  map[string]*domain.EndpointModels
-	all             []*domain.Endpoint
-	healthy         []*domain.Endpoint
-	proxyStats      ports.ProxyStats
-	securityStats   ports.SecurityStats
+	// modelStats is the per-model request stats, gathered here so the model
+	// health evaluator can aggregate the configured models' own traffic without
+	// a second collector call.
+	modelStats    map[string]ports.ModelStats
+	all           []*domain.Endpoint
+	healthy       []*domain.Endpoint
+	proxyStats    ports.ProxyStats
+	securityStats ports.SecurityStats
 }
 
 func (a *Application) gatherStatusSnapshot(ctx context.Context) (*statusSnapshot, error) {
@@ -145,12 +172,14 @@ func (a *Application) gatherStatusSnapshot(ctx context.Context) (*statusSnapshot
 	var proxyStats ports.ProxyStats
 	var securityStats ports.SecurityStats
 	var connectionStats map[string]int64
+	var modelStats map[string]ports.ModelStats
 
 	if a.statsCollector != nil {
 		endpointStats = a.statsCollector.GetEndpointStats()
 		proxyStats = a.statsCollector.GetProxyStats()
 		securityStats = a.statsCollector.GetSecurityStats()
 		connectionStats = a.statsCollector.GetConnectionStats()
+		modelStats = a.statsCollector.GetModelStats()
 	}
 
 	return &statusSnapshot{
@@ -161,17 +190,18 @@ func (a *Application) gatherStatusSnapshot(ctx context.Context) (*statusSnapshot
 		securityStats:   securityStats,
 		connectionStats: connectionStats,
 		endpointModels:  endpointModelsMap,
+		modelStats:      modelStats,
 	}, nil
 }
 
-func (a *Application) buildStatusResponse(snapshot *statusSnapshot) StatusResponse {
+func (a *Application) buildStatusResponse(ctx context.Context, snapshot *statusSnapshot) StatusResponse {
 	response := StatusResponse{
 		Timestamp: time.Now(),
 		Endpoints: make([]EndpointResponse, len(snapshot.all)),
 	}
 
 	response.Proxy = a.buildProxySummary(a.Config.Proxy)
-	response.System = a.buildSystemSummary(snapshot.all, snapshot.healthy, snapshot.proxyStats, snapshot.securityStats, snapshot.connectionStats, snapshot.endpointStats)
+	response.System = a.buildSystemSummary(ctx, snapshot.all, snapshot.healthy, snapshot.proxyStats, snapshot.securityStats, snapshot.connectionStats, snapshot.endpointStats, snapshot.modelStats)
 	// IDs derive once from the same snapshot so every payload agrees and
 	// colliding siblings stay distinct via positional disambiguators.
 	endpointIDs := buildEndpointIDs(snapshot.all)
@@ -188,7 +218,7 @@ func (a *Application) statusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	response := a.buildStatusResponse(snapshot)
+	response := a.buildStatusResponse(r.Context(), snapshot)
 
 	body, err := json.Marshal(response)
 	if err != nil {
@@ -206,7 +236,13 @@ func (a *Application) buildProxySummary(proxyConfig config.ProxyConfig) ProxySum
 	}
 }
 
-func (a *Application) buildSystemSummary(all, healthy []*domain.Endpoint, proxy ports.ProxyStats, security ports.SecurityStats, connections map[string]int64, endpointStats map[string]ports.EndpointStats) SystemSummary {
+// buildSystemSummary assembles the system summary from the evaluator's verdict
+// plus the proxy-wide display values. The verdict itself (healthy/degraded/
+// critical) is computed by the health.Evaluator selected from the health config
+// (host or model mode); this function only renders it and the surrounding
+// display fields, so the two health modes stay independent of the response
+// assembly.
+func (a *Application) buildSystemSummary(ctx context.Context, all, healthy []*domain.Endpoint, proxy ports.ProxyStats, security ports.SecurityStats, connections map[string]int64, endpointStats map[string]ports.EndpointStats, modelStats map[string]ports.ModelStats) SystemSummary {
 	var totalConnections, totalTraffic int64
 
 	for url, conn := range connections {
@@ -216,73 +252,96 @@ func (a *Application) buildSystemSummary(all, healthy []*domain.Endpoint, proxy 
 		}
 	}
 
-	hasTraffic := proxy.TotalRequests > 0
+	// The evaluator is built in NewApplication; the nil-guard keeps hand-
+	// constructed test Applications (which bypass the constructor) working by
+	// falling back to the host evaluator with the standard thresholds.
+	evaluator := a.evaluator
+	if evaluator == nil {
+		evaluator = health.NewHostEvaluator()
+	}
+	// A config that did not populate the success-rate thresholds (e.g. a bare
+	// test config) would make the evaluator treat any traffic as critical, so
+	// fall back to the standard thresholds in that case. Production configs are
+	// validated to be non-zero.
+	thresholds := a.Config.Health.SuccessRate
+	if thresholds.CriticalBelow <= 0 || thresholds.DegradedBelow <= 0 {
+		thresholds = health.DefaultThresholds()
+	}
 
-	var status string
-	if len(all) == 0 {
-		// len(healthy)/len(all) is 0/0 = NaN with zero endpoints, and every NaN
-		// comparison below is false, so both branches below would fall through
-		// to their default healthy case. A proxy with nothing to route to
-		// cannot be healthy regardless of traffic, so this is decided before
-		// the ratio is even computed.
-		status = statusCritical
-	} else {
-		healthyRatio := float64(len(healthy)) / float64(len(all))
-		if hasTraffic {
-			// Dual-threshold verdict: a healthy fleet cannot mask a failing proxy
-			// and high failure rates cannot mask healthy endpoints.
-			systemSuccessRate := float64(proxy.SuccessfulRequests) / float64(proxy.TotalRequests) * 100.0
-			switch {
-			case healthyRatio < 0.5 || systemSuccessRate < 90.0:
-				status = statusCritical
-			case healthyRatio < 0.8 || systemSuccessRate < 95.0:
-				status = statusDegraded
-			default:
-				status = statusHealthy
-			}
+	in := &health.Input{
+		All:           all,
+		Healthy:       healthy,
+		ProxyStats:    proxy,
+		ModelStats:    modelStats,
+		ModelRegistry: a.modelRegistry,
+		AliasResolver: a.aliasResolver,
+		Thresholds:    thresholds,
+		Logger:        a.logger,
+	}
+	result := evaluator.Evaluate(ctx, in)
+
+	// health_mode reports the mode that actually produced the verdict. In model
+	// mode with a real signal that is "model". When the model evaluator had no
+	// signal (e.g. a fresh boot before model discovery has run) a model-based
+	// verdict would be a spurious "critical", so re-run the host evaluator and
+	// report the host verdict instead - the honest label is then "host".
+	healthMode := health.ModeHost
+	if evaluator.Mode() == health.ModeModel {
+		if result.HasModelSignal {
+			healthMode = health.ModeModel
 		} else {
-			// Fresh boot (or no requests yet): the proxy success rate is undefined,
-			// so derive status purely from endpoint health. Without this branch a
-			// perfectly healthy zero-traffic fleet fell through to the legacy
-			// < 90.0 success-rate clause and reported critical.
-			switch {
-			case healthyRatio < 0.5:
-				status = statusCritical
-			case healthyRatio < 0.8:
-				status = statusDegraded
-			default:
-				status = statusHealthy
-			}
+			result = health.NewHostEvaluator().Evaluate(ctx, in)
 		}
 	}
 
-	totalViolations := security.RateLimitViolations + security.SizeLimitViolations
+	// Display values: in model mode with a real signal the success_rate and
+	// has_traffic reflect the configured models' own traffic (result.Scoped);
+	// otherwise (host mode, or the model-mode fallback) they reflect the
+	// proxy-wide totals, preserving the historical display.
+	hasTraffic := proxy.TotalRequests > 0
+	var successRate *float64
+	if proxy.TotalRequests > 0 {
+		rate := float64(proxy.SuccessfulRequests) / float64(proxy.TotalRequests) * 100.0
+		successRate = &rate
+	}
+	if result.Scoped {
+		hasTraffic = result.HasTraffic
+		successRate = result.SuccessRate
+	}
 
 	// No traffic means the success rate is undefined; noTrafficSuccessRate
 	// mirrors the endpoint-level convention in handler_status_endpoints.go and
 	// stops the dashboard rendering a misleading "0%" on a fresh boot.
 	successRateStr := noTrafficSuccessRate
-	if hasTraffic {
-		systemSuccessRate := float64(proxy.SuccessfulRequests) / float64(proxy.TotalRequests) * 100.0
-		successRateStr = format.Percentage(systemSuccessRate)
+	if hasTraffic && successRate != nil {
+		successRateStr = format.Percentage(*successRate)
 	}
 
-	return SystemSummary{
+	summary := SystemSummary{
 		Version:            version.Version,
 		Commit:             version.Commit,
-		Status:             status,
+		Status:             result.Status,
 		EndpointsUp:        format.EndpointsUp(len(healthy), len(all)),
 		SuccessRate:        successRateStr,
 		AvgLatency:         format.Latency(proxy.AverageLatency),
 		ActiveConnections:  totalConnections,
-		SecurityViolations: totalViolations,
+		SecurityViolations: security.RateLimitViolations + security.SizeLimitViolations,
 		TotalTraffic:       format.Bytes(util.SafeUint64(totalTraffic)),
+		Sticky:             a.stickyStatsBlock(),
 		TotalRequests:      proxy.TotalRequests,
 		TotalFailures:      proxy.FailedRequests,
 		UptimeHuman:        format.Duration2(time.Since(a.StartTime)),
 		StartTime:          a.StartTime,
 		HasTraffic:         hasTraffic,
+		HealthMode:         healthMode,
 	}
+	// The per-model breakdown is only meaningful when a model verdict was
+	// actually used; in host mode (and the model-mode fallback) it stays
+	// omitted so the default payload is unchanged.
+	if healthMode == health.ModeModel && len(result.Models) > 0 {
+		summary.Models = result.Models
+	}
+	return summary
 }
 
 func (a *Application) buildUnifiedEndpoints(all []*domain.Endpoint, statsMap map[string]ports.EndpointStats,
@@ -316,6 +375,12 @@ func (a *Application) buildUnifiedEndpoints(all []*domain.Endpoint, statsMap map
 		}
 
 		endpoints[i] = EndpointResponse{
+			RuntimeMetrics: func() *EndpointRuntimeMetrics {
+				if a.runtimeMetrics == nil {
+					return nil
+				}
+				return a.runtimeMetrics.Snapshot(endpoint)
+			}(),
 			Name:        endpoint.Name,
 			Status:      endpoint.Status.String(),
 			Priority:    endpoint.Priority,
@@ -469,6 +534,18 @@ func hashEtagInt64Ptr(h hash.Hash, v *int64) {
 	hashEtagInt64(h, *v)
 }
 
+// hashEtagFloat64Ptr encodes presence like the int64 pointer form and the value in
+// shortest round-trip form (locale-independent, so a 0.1 read from Influx and
+// the 0.1 the provider computed hash identically in every environment).
+func hashEtagFloat64Ptr(h hash.Hash, v *float64) {
+	if v == nil {
+		_, _ = h.Write(etagSep)
+		return
+	}
+	_, _ = h.Write(strconv.AppendFloat(make([]byte, 0, 24), *v, 'g', -1, 64))
+	_, _ = h.Write(etagSep)
+}
+
 // hashEtagTime encodes a wall-clock instant via UnixNano. Only absolute event
 // times reach this path; the relative time-ago / time-until renderings used in
 // the dashboard (uptime, last_check, next_check, last_seen, last_model_sync)
@@ -611,6 +688,16 @@ func hashStatusResponse(resp *StatusResponse) string {
 	hashEtagInt64(h, resp.System.SecurityViolations)
 	hashEtagInt64(h, resp.System.TotalRequests)
 	hashEtagInt64(h, resp.System.TotalFailures)
+	hashEtagString(h, resp.System.HealthMode)
+	for i := range resp.System.Models {
+		m := &resp.System.Models[i]
+		hashEtagString(h, m.Name)
+		hashEtagString(h, m.Status)
+		hashEtagInt64(h, m.TotalRequests)
+		hashEtagInt64(h, m.SuccessfulRequests)
+		hashEtagInt64(h, m.FailedRequests)
+		hashEtagString(h, m.SuccessRate)
+	}
 
 	hashEtagString(h, resp.Security.Status)
 	hashEtagInt64(h, int64(resp.Security.BlockedIPs))
@@ -629,7 +716,9 @@ func hashStatusResponse(resp *StatusResponse) string {
 // change on every poll; NextCheckAt/HealthCheckAt are skipped too - they
 // advance on every health-check tick (30s, see internal/adapter/health)
 // regardless of whether the endpoint's status actually changed, which
-// churned this ETag under zero traffic and defeated caching.
+// churned this ETag under zero traffic and defeated caching. The runtime
+// metrics contribution is hashed values-only for the same reason (see
+// hashEndpointRuntimeMetrics).
 func hashEndpointResponse(h hash.Hash, ep *EndpointResponse) {
 	hashEtagString(h, ep.ID)
 	hashEtagString(h, ep.Name)
@@ -645,6 +734,7 @@ func hashEndpointResponse(h hash.Hash, ep *EndpointResponse) {
 	hashEtagInt64(h, ep.MinLatencyMs)
 	hashEtagInt64(h, ep.MaxLatencyMs)
 	hashEtagInt64Ptr(h, ep.AvgLatencyMs)
+	hashEndpointRuntimeMetrics(h, ep.RuntimeMetrics)
 	hashEtagTime(h, ep.Models.LastUpdated)
 	hashEtagInt64(h, ep.Models.Count)
 }

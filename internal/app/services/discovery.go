@@ -24,24 +24,30 @@ import (
 // are validated before the proxy accepts traffic, preventing "no healthy endpoints"
 // errors during the critical startup phase.
 type DiscoveryService struct {
+	statsCollector ports.StatsCollector
+	logger         logger.StyledLogger
+	registry       domain.ModelRegistry
+	endpointRepo   domain.EndpointRepository
+	loadReader     health.LoadReader
+	config         *config.DiscoveryConfig
 	// modelCapabilities mirrors the top-level config model_capabilities map
 	// (operator per-model declarations); installed once at wiring time.
 	modelCapabilities map[string][]string
-	config         *config.DiscoveryConfig
-	registryConfig *config.ModelRegistryConfig
-	healthChecker  *health.HTTPHealthChecker
-	statsCollector ports.StatsCollector
-	statsService   *StatsService
-	logger         logger.StyledLogger
-	modelDiscovery *discovery.ModelDiscoveryService
-	registry       domain.ModelRegistry
-	endpointRepo   domain.EndpointRepository
+	registryConfig    *config.ModelRegistryConfig
+	healthChecker     *health.HTTPHealthChecker
+	statsService      *StatsService
+	modelDiscovery    *discovery.ModelDiscoveryService
 	// purgeDeadFn, when set, is called with the current routable endpoint list
 	// whenever a backend transitions to unhealthy. Wired by the proxy layer so sticky
 	// session entries for dead backends are evicted promptly rather than waiting for TTL.
 	// Stored atomically because SetPurgeDeadEndpointsFn is called from the main goroutine
 	// while the health-check goroutine may concurrently invoke the callback.
 	purgeDeadFn atomic.Pointer[func([]*domain.Endpoint)]
+	// Load-aware Busy grading params (proxy.busy_queue_depth). The health
+	// checker is created in Start(), and the app wiring calls SetLoadAwareness
+	// before any service starts, so the params are stashed here and applied
+	// when the checker comes into existence.
+	busyQueueDepth float64
 }
 
 // NewDiscoveryService creates a new discovery service
@@ -117,9 +123,16 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 	}
 
 	s.healthChecker = health.NewHTTPHealthCheckerWithDefaults(s.endpointRepo, s.logger)
+	s.armLoadAwareGrading()
 
-	// Purge sticky session entries for any backend that goes offline. The purgeFn is
-	// nil when sticky sessions are disabled, making this callback a cheap no-op then.
+	// Evict sticky session entries for backends that LEFT THE FLEET. The purgeFn
+	// is nil when sticky sessions are disabled, making this callback a cheap
+	// no-op then. NOTE the GetAll: the wrapper's contract is registry
+	// membership, not health. Passing GetRoutable here meant every unhealthy
+	// transition deleted every pin to that node - a blip purged the whole
+	// node's KV affinity, and the conversation never came back. Health blips
+	// are now ridden out by the sticky wrapper (bypass outcome, pin kept);
+	// only config removal is unambiguous enough to evict.
 	s.healthChecker.SetUnhealthyCallback(health.UnhealthyCallbackFunc(func(ctx context.Context, _ *domain.Endpoint) {
 		fn := s.purgeDeadFn.Load()
 		if fn == nil {
@@ -210,6 +223,22 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 }
 
 // Stop gracefully shuts down discovery components
+// armLoadAwareGrading wires the queue reader into the health checker and
+// reports the result once. The boot line is gated on the checker's own
+// accessor - the single source of truth for "armed" - so the logged
+// sentence and the grading state cannot drift apart if arming ever grows a
+// path that does not go through the config field. Extracted from Start so
+// the pinned gocognit budget for Start stays green.
+func (s *DiscoveryService) armLoadAwareGrading() {
+	if s.busyQueueDepth <= 0 || s.loadReader == nil {
+		return
+	}
+	s.healthChecker.SetLoadAwareness(s.busyQueueDepth, s.loadReader)
+	if s.healthChecker.LoadAwarenessArmed() {
+		s.logger.Info("Load-aware Busy grading armed", "queue_depth_threshold", s.busyQueueDepth)
+	}
+}
+
 func (s *DiscoveryService) Stop(ctx context.Context) error {
 	s.logger.Info(" Stopping discovery service")
 
@@ -268,12 +297,20 @@ func (s *DiscoveryService) GetDiscoveryService() (ports.DiscoveryService, error)
 	return s, nil
 }
 
-// GetHealthyEndpoints implements ports.DiscoveryService
+// GetHealthyEndpoints implements ports.DiscoveryService. It is a DISPATCH candidate
+// source, not a status listing: it returns the ROUTABLE set (healthy/busy/warming),
+// mirroring endpointRepositoryAdapter.GetHealthyEndpoints. The graded-weight ladder
+// (healthy 1.0 / busy 0.3 / warming 0.1) only works while a Busy endpoint stays a
+// candidate at reduced weight; with a healthy-only filter, load-aware Busy grading
+// (proxy.busy_queue_depth) removes the endpoint from routing entirely, so an alias
+// whose only live carrier is graded Busy answers 404 model_not_found for the whole
+// probe cycle instead of degrading to reduced-weight routing.
+// Status/model listing handlers keep the strict repository GetHealthy.
 func (s *DiscoveryService) GetHealthyEndpoints(ctx context.Context) ([]*domain.Endpoint, error) {
 	if s.endpointRepo == nil {
 		return nil, errors.New("endpoint repository not initialized")
 	}
-	return s.endpointRepo.GetHealthy(ctx)
+	return s.endpointRepo.GetRoutable(ctx)
 }
 
 // GetEndpoints implements ports.DiscoveryService
@@ -296,9 +333,24 @@ func (s *DiscoveryService) SetStatsService(statsService *StatsService) {
 	s.statsService = statsService
 }
 
-// SetPurgeDeadEndpointsFn registers a function to call with the current routable
-// endpoint list whenever a backend transitions to unhealthy. Used by the proxy layer
-// to evict sticky session entries for dead backends without waiting for TTL expiry.
+// SetLoadAwareness arms load-aware Busy grading (proxy.busy_queue_depth,
+// reader = runtime-metrics sampler). threshold <= 0 is inert. Safe at any
+// point in the lifecycle: the checker is created in Start(), which runs AFTER
+// the app wiring phase, so the params are stashed on the service and applied
+// when the checker is constructed (and immediately, if it already exists).
+func (s *DiscoveryService) SetLoadAwareness(threshold float64, reader health.LoadReader) {
+	s.busyQueueDepth = threshold
+	s.loadReader = reader
+	if s.healthChecker != nil {
+		s.healthChecker.SetLoadAwareness(threshold, reader)
+	}
+}
+
+// SetPurgeDeadEndpointsFn registers a function the health checker calls with the
+// REGISTERED endpoint list (GetAll) after an endpoint transitions to unhealthy -
+// the proxy layer turns that into a sticky purge of pins whose target left the
+// fleet. The argument is deliberately not the routable set: a health blip must
+// not delete the affected node's KV affinity.
 func (s *DiscoveryService) SetPurgeDeadEndpointsFn(fn func([]*domain.Endpoint)) {
 	s.purgeDeadFn.Store(&fn)
 }

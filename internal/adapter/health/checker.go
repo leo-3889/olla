@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -18,8 +20,23 @@ import (
 )
 
 const (
-	DefaultConcurrentChecks        = 5
-	DefaultHealthCheckInterval     = 30 * time.Second
+	// Structured-log keys repeated across transition branches (goconst).
+	logKeyStatus      = "status"
+	logKeyNextCheckIn = "next_check_in"
+
+	DefaultConcurrentChecks = 5
+	// The tick cadence is the FLOOR of every endpoint's effective check
+	// cadence: check_interval below it cannot be honoured (the due-filter
+	// runs per tick), and the dashboard's Last/Next chk columns move on it.
+	// 5s is the fleet's configured check_interval, so the GUI clock and the
+	// probes agree.
+	DefaultHealthCheckInterval = 5 * time.Second
+	// Per-tick probe budget, deliberately DECOUPLED from the tick cadence:
+	// halving the interval (30s -> 10s) must not halve the budget below the
+	// fleet's check_timeout (10s live) - derive-from-interval/2 cancelled
+	// slow-but-alive probes at 5s. 15s covers one full probe round with slack.
+	HealthCheckTickBudget          = 15 * time.Second
+	LogThrottleInterval            = 2 * time.Minute
 	DefaultRecoveryCallbackTimeout = 10 * time.Second
 )
 
@@ -28,10 +45,104 @@ type HTTPHealthChecker struct {
 	logger            logger.StyledLogger
 	recoveryCallback  RecoveryCallback
 	unhealthyCallback UnhealthyCallback
-	healthClient      *HealthClient
-	ticker            *time.Ticker
-	stopCh            chan struct{}
-	isRunning         atomic.Bool
+
+	// Load-aware Busy grading (proxy.busy_queue_depth). Zero threshold (the
+	// default) keeps the probe verdict ungraded: only the operator's opt-in
+	// steers on engine queue depth.
+	loadReader   LoadReader
+	healthClient *HealthClient
+
+	ticker         *time.Ticker
+	stopCh         chan struct{}
+	busyQueueDepth float64
+	isRunning      atomic.Bool
+}
+
+// LoadReader reports the freshest engine queue depth for an endpoint
+// (load-aware Busy grading). Implemented by the runtime-metrics sampler;
+// "not known" is an honest answer, not a zero.
+type LoadReader interface {
+	QueueDepthFor(endpoint *domain.Endpoint) (float64, bool)
+}
+
+// SetLoadAwareness arms Busy grading: a probe-healthy endpoint whose engine
+// queue depth is >= threshold is graded Busy (routable at reduced SWRR
+// weight) instead of Healthy, so new conversations steer away from a
+// saturating node BEFORE it starts refusing connections. threshold <= 0
+// disables grading.
+func (c *HTTPHealthChecker) SetLoadAwareness(threshold float64, reader LoadReader) {
+	c.loadReader = reader
+	c.busyQueueDepth = threshold
+}
+
+// LoadAwarenessArmed reports whether Busy grading is active (threshold > 0
+// and a reader wired). Exposed for startup logging and lifecycle tests.
+func (c *HTTPHealthChecker) LoadAwarenessArmed() bool {
+	return c.busyQueueDepth > 0 && c.loadReader != nil
+}
+
+// gradeProbeStatus maps a transport-successful probe to a serving status,
+// grading Healthy -> Busy when the engine reports a queue at or above the
+// threshold. Kept as a pure function: the graded Busy is NOT a probe failure
+// (the engine answered; the old scheduler counting Busy as failure and
+// breaker-striking a loaded-but-alive node must not be reintroduced), so
+// isSuccess is computed from the raw probe result, never from the grade.
+func gradeProbeStatus(status domain.EndpointStatus, threshold float64, reader LoadReader, endpoint *domain.Endpoint) domain.EndpointStatus {
+	// Per-host override wins over the fleet default: endpoint config
+	// busy_queue_depth (nil = inherit). 0 on the host = never Busy there
+	// even while the fleet default is armed.
+	if endpoint != nil && endpoint.BusyQueueDepth != nil {
+		threshold = float64(*endpoint.BusyQueueDepth)
+	}
+	if threshold <= 0 || reader == nil || status != domain.StatusHealthy {
+		return status
+	}
+	if q, ok := reader.QueueDepthFor(endpoint); ok && q >= threshold {
+		return domain.StatusBusy
+	}
+	return status
+}
+
+// deadlineClient adapts http.Client's per-client hard Timeout to each
+// request's context deadline. The probe budget is endpoint.CheckTimeout
+// (enforced as a context deadline in HealthClient.performSingleCheck), but a
+// single shared http.Client with a fixed Timeout (historically
+// DefaultHealthCheckerTimeout = 5s) caps every probe at that constant: a
+// check_timeout above it was a placebo, and a healthy-but-slow engine (probe
+// latency 5-10s under queue pressure, measured on the live fleet 2026-10-19)
+// was declared unhealthy for a budget it was never given. The context
+// deadline stays the authority - the per-client Timeout sits one second
+// above it so real timeouts surface as context.DeadlineExceeded (classified
+// Timeout, retried/backed off correctly) rather than the transport's opaque
+// "timeout awaiting response headers". One client per 1s budget bucket, all
+// sharing the template Transport, so connection pooling is preserved.
+type deadlineClient struct {
+	templ    *http.Client
+	byBudget map[time.Duration]*http.Client
+	mu       sync.Mutex
+}
+
+func newDeadlineClient(templ *http.Client) *deadlineClient {
+	return &deadlineClient{templ: templ, byBudget: make(map[time.Duration]*http.Client)}
+}
+
+func (d *deadlineClient) Do(req *http.Request) (*http.Response, error) {
+	budget := DefaultHealthCheckerTimeout
+	if dl, ok := req.Context().Deadline(); ok {
+		if left := time.Until(dl).Round(time.Second); left > 0 {
+			budget = left
+		}
+	}
+	d.mu.Lock()
+	client, ok := d.byBudget[budget]
+	if !ok {
+		c := *d.templ // shallow copy: same Transport, per-budget Timeout
+		c.Timeout = budget + time.Second
+		client = &c
+		d.byBudget[budget] = client
+	}
+	d.mu.Unlock()
+	return client.Do(req)
 }
 
 func NewHTTPHealthChecker(repository domain.EndpointRepository, logger logger.StyledLogger, client HTTPClient) *HTTPHealthChecker {
@@ -75,7 +186,7 @@ func NewHTTPHealthCheckerWithDefaults(repository domain.EndpointRepository, logg
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: DefaultHealthCheckerResponseHeaderTimeout,
 	})
-	return NewHTTPHealthChecker(repository, logger, client)
+	return NewHTTPHealthChecker(repository, logger, newDeadlineClient(client))
 }
 
 func (c *HTTPHealthChecker) Check(ctx context.Context, endpoint *domain.Endpoint) (domain.HealthCheckResult, error) {
@@ -158,7 +269,7 @@ func (c *HTTPHealthChecker) healthCheckLoop(ctx context.Context) {
 				// Derive from the loop's own context so in-flight checks are
 				// cancelled when the checker shuts down, rather than running
 				// to their full timeout against an already-stopped service.
-				checkCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckInterval/2)
+				checkCtx, cancel := context.WithTimeout(ctx, HealthCheckTickBudget)
 				defer cancel()
 				c.performHealthChecks(checkCtx)
 			}()
@@ -239,7 +350,7 @@ func (c *HTTPHealthChecker) checkEndpoint(ctx context.Context, endpoint *domain.
 	result, err := c.healthClient.Check(ctx, endpoint)
 
 	oldStatus := endpoint.Status
-	newStatus := result.Status
+	newStatus := gradeProbeStatus(result.Status, c.busyQueueDepth, c.loadReader, endpoint)
 	statusChanged := oldStatus != newStatus
 
 	endpointCopy := *endpoint
@@ -347,7 +458,7 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 				endpoint.Name,
 				newStatus,
 				"latency", result.Latency,
-				"next_check_in", nextInterval)
+				logKeyNextCheckIn, nextInterval)
 
 		case oldStatus == domain.StatusUnknown:
 			// Initial discovery of unhealthy endpoint
@@ -366,9 +477,9 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 			}
 			c.logger.WarnWithContext("Endpoint discovered offline:", endpoint.Name, logger.LogContext{
 				UserArgs: []any{
-					"status", newStatus.String(),
+					logKeyStatus, newStatus.String(),
 					"latency", result.Latency,
-					"next_check_in", nextInterval,
+					logKeyNextCheckIn, nextInterval,
 				},
 				DetailedArgs: detailedArgs,
 			})
@@ -398,11 +509,11 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 			}
 			c.logger.WarnWithContext("Endpoint status changed:", endpoint.Name, logger.LogContext{
 				UserArgs: []any{
-					"status", newStatus.String(),
+					logKeyStatus, newStatus.String(),
 					"was", oldStatus.String(),
 					"consecutive_failures", endpoint.ConsecutiveFailures + 1,
 					"latency", result.Latency,
-					"next_check_in", nextInterval,
+					logKeyNextCheckIn, nextInterval,
 				},
 				DetailedArgs: detailedArgs,
 			})
@@ -425,9 +536,9 @@ func (c *HTTPHealthChecker) logHealthCheckResult(
 
 		c.logger.WarnWithContext("Endpoint still having issues:", endpoint.Name, logger.LogContext{
 			UserArgs: []any{
-				"status", newStatus.String(),
+				logKeyStatus, newStatus.String(),
 				"consecutive_failures", endpoint.ConsecutiveFailures + 1,
-				"next_check_in", nextInterval,
+				logKeyNextCheckIn, nextInterval,
 			},
 			DetailedArgs: detailedArgs,
 		})
