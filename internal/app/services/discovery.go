@@ -115,12 +115,12 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 		if fn == nil {
 			return
 		}
-		routable, err := s.endpointRepo.GetRoutable(ctx)
+		registered, err := s.endpointRepo.GetAll(ctx)
 		if err != nil {
-			s.logger.Warn("Failed to fetch routable endpoints for sticky session purge", "error", err)
+			s.logger.Warn("Failed to fetch registered endpoints for sticky session purge", "error", err)
 			return
 		}
-		(*fn)(routable)
+		(*fn)(registered)
 	}))
 
 	if err := s.healthChecker.StartChecking(ctx); err != nil {

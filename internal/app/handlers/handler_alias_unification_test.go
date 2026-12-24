@@ -67,7 +67,7 @@ func TestConfiguredAliasNameUnification(t *testing.T) {
 						requested = strings.ToLower(requested)
 					}
 					assert.Equal(t, requested, ctx.Value(constants.ContextModelKey))
-					expectedKey, _ := balancer.ComputeStickyKey(r, tc.stickyModel, stickyConfig, nil)
+					expectedKey, _ := balancer.ComputeStickyKey(r, tc.stickyModel, stickyConfig, nil, false)
 					require.NotEmpty(t, expectedKey)
 					assert.Equal(t, expectedKey, ctx.Value(constants.ContextStickyKeyKey), "case variants of one alias must keep the same session affinity")
 					assert.Equal(t, tc.target, core.ResolvedModelName(ctx, endpoint, requested), "stats must retain the native target even when it resembles another alias")

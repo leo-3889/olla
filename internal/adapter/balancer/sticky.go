@@ -4,9 +4,11 @@ import (
 	"context"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -30,9 +32,24 @@ type StickyOutcome = domain.StickyOutcome
 // goroutines will select valid backends and the last writer wins, which
 // converges quickly in practice.
 type StickySessionWrapper struct {
-	inner domain.EndpointSelector
-	store *ttlcache.Cache[string, string]
-	cfg   config.StickySessionConfig
+	inner        domain.EndpointSelector
+	store        *ttlcache.Cache[string, string]
+	resultCounts map[string]uint64
+	sourceCounts map[string]uint64
+	cfg          config.StickySessionConfig
+
+	// mu guards the outcome counters (results per outcome, per key source).
+	// Select is the per-request hot path; the critical section is two map
+	// increments, so a mutex is cheaper than per-source atomics here.
+	mu sync.Mutex
+}
+
+// recordOutcome counts a routing decision for /internal/stats/sticky.
+func (s *StickySessionWrapper) recordOutcome(result, source string) {
+	s.mu.Lock()
+	s.resultCounts[result]++
+	s.sourceCounts[source]++
+	s.mu.Unlock()
 }
 
 // NewStickySessionWrapper wraps inner with sticky session affinity using cfg.
@@ -52,9 +69,11 @@ func NewStickySessionWrapper(inner domain.EndpointSelector, cfg config.StickySes
 	)
 
 	return &StickySessionWrapper{
-		inner: inner,
-		store: store,
-		cfg:   cfg,
+		inner:        inner,
+		store:        store,
+		cfg:          cfg,
+		resultCounts: make(map[string]uint64),
+		sourceCounts: make(map[string]uint64),
 	}
 }
 
@@ -94,9 +113,15 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 	source := constants.GetStickyKeySource(ctx)
 
 	if key == "" {
-		// No affinity key — pass through transparently.
+		// No affinity key — pass through transparently. This wrapper only
+		// exists when the feature is enabled, so "disabled" would be a lie:
+		// the cascade ran and every source declined. Operators reading
+		// "disabled" concluded sticky was off when it was the key that was
+		// missing (an over-eager scan budget, a streaming path that never
+		// buffered) — "no_key" states what actually happened.
+		s.recordOutcome("no_key", "none")
 		if outcome != nil {
-			outcome.Result = "disabled"
+			outcome.Result = "no_key"
 			outcome.Source = "none"
 		}
 		return s.inner.Select(ctx, endpoints)
@@ -109,6 +134,7 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 		for _, ep := range endpoints {
 			if ep.Status.IsRoutable() && ep.URLString == pinnedURL {
 				// Sticky hit — backend is still alive and serving this model.
+				s.recordOutcome("hit", source)
 				if outcome != nil {
 					outcome.Result = "hit"
 					outcome.Source = source
@@ -116,23 +142,39 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 				return ep, nil
 			}
 		}
-		// Pinned backend is gone or unhealthy — fall through to repin.
 	}
 
 	chosen, err := s.inner.Select(ctx, endpoints)
 	if err != nil {
+		// Record before returning: an inner selector failure pins nothing, so
+		// it IS a miss, and these balancer-side failures (selector errors, an
+		// empty routable tier under a full outage) are exactly what the sticky
+		// counters - the F1/F4 acceptance probe - were blind to.
+		s.recordOutcome("miss", source)
+		if outcome != nil {
+			outcome.Result = "miss"
+			outcome.Source = source
+		}
 		return nil, err
 	}
 
-	// Record the affinity mapping for future turns.
-	s.store.Set(key, chosen.URLString, ttlcache.DefaultTTL)
-
 	result := "miss"
 	if item != nil {
-		// We had a pin but the backend was no longer routable.
-		result = "repin"
+		// Blip: the pinned backend is present (this candidate list is
+		// per-model and registry-scoped) but currently non-routable. Ride
+		// the turn out on the inner selector and KEEP the pin — no store.Set.
+		// The old behaviour overwrote the entry with the surviving node, so
+		// one 46s health blip migrated every conversation on that node and
+		// none of them ever went home: a permanent, self-inflicted KV-cache
+		// cold start on the whole fleet. With the pin kept, the conversation
+		// returns to its warm node the moment it recovers.
+		result = "bypass"
+	} else {
+		// First turn of a conversation — pin the chosen backend.
+		s.store.Set(key, chosen.URLString, ttlcache.DefaultTTL)
 	}
 
+	s.recordOutcome(result, source)
 	if outcome != nil {
 		outcome.Result = result
 		outcome.Source = source
@@ -141,40 +183,90 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 	return chosen, nil
 }
 
-// PurgeDeadEndpoints removes session entries that point to backends no longer
-// present in the provided routable set. Callers can invoke this periodically
-// (e.g. on health-check updates) to reclaim store capacity proactively.
-func (s *StickySessionWrapper) PurgeDeadEndpoints(routable []*domain.Endpoint) {
-	alive := make(map[string]struct{}, len(routable))
-	for _, ep := range routable {
+// PurgeDeadEndpoints removes session entries that point to backends ABSENT
+// from the provided endpoint set. The contract is REGISTRY membership, not
+// health: callers must pass every registered endpoint (GetAll), healthy or
+// not, so this evicts pins only when an endpoint leaves the fleet (config
+// removal) - the one unambiguous case. Passing the routable subset used to
+// delete every pin to a node the moment it flapped unhealthy, which -
+// combined with Select's pin-overwrite on repin - turned a 46s blip into a
+// fleet-wide KV cold start. Blips are now ridden out by Select (bypass).
+// Pins to a permanently dead node age out through the idle TTL.
+func (s *StickySessionWrapper) PurgeDeadEndpoints(registered []*domain.Endpoint) {
+	alive := make(map[string]struct{}, len(registered))
+	for _, ep := range registered {
 		alive[ep.URLString] = struct{}{}
 	}
 
+	// Collect first, delete after: ttlcache's Range walks the LRU list with
+	// `item = item.Next()` and stdlib container/list.Remove nils the removed
+	// element's next/prev, so deleting INSIDE the callback ends the walk at the
+	// first eviction (Range's own doc: "mutating the cache while ranging is not
+	// supported"). One pin per call is exactly the defect that left every pin of
+	// a retired endpoint alive for the whole idle TTL.
+	var dead []string
 	s.store.Range(func(item *ttlcache.Item[string, string]) bool {
 		if _, ok := alive[item.Value()]; !ok {
-			s.store.Delete(item.Key())
+			dead = append(dead, item.Key())
 		}
 		return true
 	})
+	for _, k := range dead {
+		s.store.Delete(k)
+	}
 }
 
 // ComputeStickyKey derives an affinity key for this request using the configured
 // key_sources cascade. The key is model-scoped so the same client talking to
 // different models does not cross-contaminate their session state.
 //
+// Sources are tried in the configured order: session_header,
+// first_user_message, prefix_hash, auth_header, ip.
+//
 // Returns ("", "") when no source produces a usable key.
 // Exported so handlers can compute the key before invoking the balancer.
-func ComputeStickyKey(r *http.Request, modelName string, cfg config.StickySessionConfig, body []byte) (key, source string) {
+//
+// bodyTruncated reports that `body` is a scan SNAPSHOT cut short by
+// proxy.sticky_sessions.key_scan_bytes, i.e. the conversation's first turn is
+// not present. In that state the body-scanning sources are worse than useless:
+// first_user_message yields nothing, and prefix_hash falls back to hashing the
+// shared system-prompt prefix - the exact whole-agent flock this source was
+// built to replace. Both are skipped, and the cascade then STOPS: the
+// identity-wide sources (auth_header hashes the shared Authorization value, ip
+// the shared client address) would pin every conversation of one credential to
+// one node, silently and far coarser than prefix_hash. Returning no_key keeps
+// the request routable (bypass: plain balancer selection) and visible in the
+// sticky_source=no_key counter, which is how an operator learns the scan budget
+// is too small.
+func ComputeStickyKey(r *http.Request, modelName string, cfg config.StickySessionConfig, body []byte, bodyTruncated bool) (key, source string) {
+	bodyScanTruncated := false
+
 	for _, src := range cfg.KeySources {
 		var k, s string
 		switch src {
 		case "session_header":
 			k, s = stickyKeyFromSessionHeader(r, modelName)
 		case "prefix_hash":
+			if bodyTruncated {
+				bodyScanTruncated = true
+				continue
+			}
 			k, s = stickyKeyFromPrefixHash(body, modelName, cfg.PrefixHashBytes)
+		case "first_user_message":
+			if bodyTruncated {
+				bodyScanTruncated = true
+				continue
+			}
+			k, s = stickyKeyFromFirstTurn(body, modelName)
 		case "auth_header":
+			if bodyScanTruncated {
+				continue
+			}
 			k, s = stickyKeyFromAuthHeader(r, modelName)
 		case "ip":
+			if bodyScanTruncated {
+				continue
+			}
 			k, s = stickyKeyFromIP(r, modelName)
 		}
 		if k != "" {
@@ -221,6 +313,102 @@ func stickyKeyFromPrefixHash(body []byte, modelName string, prefixBytes int) (st
 	return strings.ReplaceAll(modelName, ":", "_") + ":" + uint64ToHex(h.Sum64()), "prefix_hash"
 }
 
+// stickyKeyFromFirstTurn hashes the first non-system turn of the conversation
+// (OpenAI chat "messages"; the raw "prompt" for completions-style bodies).
+//
+// Why this exists: prefix_hash keys the first prefix_hash_bytes bytes of the
+// messages array, which for agent clients is the shared system prompt. Every
+// conversation from one agent therefore produces the SAME key, so the whole
+// agent - hundreds of conversations - is pinned to one node while the sliding
+// TTL keeps refreshing on each hit, and the fleet migrates as a flock when the
+// entry finally dies. Measured 2026-10-19 on the live gateway: 10191 sticky
+// hits over 12 active sessions.
+//
+// The first user turn is unique per conversation and stable across every later
+// turn of it (chat-completions clients resend the history verbatim), so this
+// source pins one conversation to one node - the KV-warm reuse prefix_hash was
+// meant to provide, at conversation granularity instead of prompt-template
+// granularity. Requires the handler to have buffered past the system prompt:
+// see proxy.sticky_sessions.key_scan_bytes.
+func stickyKeyFromFirstTurn(body []byte, modelName string) (string, string) {
+	if len(body) == 0 {
+		return "", ""
+	}
+
+	// The key folds the system prompt fingerprint into the first user turn:
+	// hashing the turn ALONE collides on identical openers - "hi", "continue",
+	// a fixed job prompt - and every conversation that opens with the same
+	// text on the same model shares a key (and a node). A fleet running
+	// fixed-opener consumers (the wa-bot class) re-flocks exactly like the
+	// prefix_hash design this source replaced. Two agents that share a system
+	// prompt AND an opener remain one pin: from the gateway's view they are
+	// byte-identical requests, and no key can separate them.
+	const sysFingerprintBytes = 2048
+	var first, system string
+	if msgs := gjson.GetBytes(body, "messages"); msgs.IsArray() {
+		msgs.ForEach(func(_, turn gjson.Result) bool {
+			if turn.Get("role").String() == "system" {
+				if system == "" {
+					system = turn.Get("content").Raw
+				}
+				return true
+			}
+			content := turn.Get("content").Raw
+			if content == "" || content == "null" {
+				return true
+			}
+			first = content
+			return false
+		})
+	}
+	if system == "" {
+		// Anthropic-format bodies carry the system prompt as a TOP-LEVEL field
+		// (a plain string, or an array of {type:"text",text:...} blocks). The
+		// Anthropic->OpenAI translator folds it into messages[0].system, but the
+		// sticky key is computed from the RAW body before translation
+		// (handler_translation), so without this fold the fingerprint omits the
+		// system prompt entirely: conversations that open with the same text
+		// under DIFFERENT system prompts - several agents behind one gateway -
+		// collide onto one pin. Match the translator's flattening
+		// (request.go: joined text blocks).
+		if sysTop := gjson.GetBytes(body, "system"); sysTop.Exists() {
+			if sysTop.IsArray() {
+				var parts []string
+				sysTop.ForEach(func(_, block gjson.Result) bool {
+					if text := block.Get("text").String(); text != "" {
+						parts = append(parts, text)
+					}
+					return true
+				})
+				system = strings.Join(parts, "\n")
+			} else {
+				// String() not Raw: the block form yields unquoted text, and the
+				// two Anthropic system shapes must fingerprint identically (the
+				// JSON quotes of Raw would split one prompt across two pins).
+				system = sysTop.String()
+			}
+		}
+	}
+
+	if first == "" {
+		// Completions-style body (/v1/completions and passthroughs): the prompt
+		// itself is the conversation's opening turn.
+		first = gjson.GetBytes(body, "prompt").Raw
+	}
+	if first == "" {
+		return "", ""
+	}
+
+	if len(system) > sysFingerprintBytes {
+		system = system[:sysFingerprintBytes]
+	}
+	h := fnv.New64a()
+	h.Write([]byte(system))
+	h.Write([]byte{0x1f}) // unit separator: system||turn must not equal turn of a body with the bytes merged
+	h.Write([]byte(first))
+	return "turn:" + strings.ReplaceAll(modelName, ":", "_") + ":" + uint64ToHex(h.Sum64()), "first_user_message"
+}
+
 // stickyKeyFromAuthHeader hashes the Authorization header value so that tokens
 // are never stored in plaintext inside the session store.
 func stickyKeyFromAuthHeader(r *http.Request, modelName string) (string, string) {
@@ -253,28 +441,56 @@ func stickyKeyFromIP(r *http.Request, modelName string) (string, string) {
 
 // StickyStats holds a point-in-time snapshot of sticky session activity.
 type StickyStats struct {
-	Enabled        bool   `json:"enabled"`
-	ActiveSessions int    `json:"active_sessions"`
-	Insertions     uint64 `json:"insertions"`
-	Hits           uint64 `json:"hits"`
-	Misses         uint64 `json:"misses"`
-	Evictions      uint64 `json:"evictions"`
-	MaxSessions    uint64 `json:"max_sessions"`
-	IdleTTLSeconds int    `json:"idle_ttl_seconds"`
+
+	// Results counts Select outcomes by label (hit/miss/bypass/no_key) and
+	// Sources by producing key source; both are wrapper-level, unlike the
+	// ttlcache hits/misses above which are store lookups. SessionsByEndpoint
+	// maps pinned backend URL -> live session count: the per-node answer
+	// ("is the fast tier even right now") that the aggregate counters cannot
+	// give.
+	Results            map[string]uint64 `json:"results"`
+	Sources            map[string]uint64 `json:"key_sources"`
+	SessionsByEndpoint map[string]int    `json:"sessions_by_endpoint"`
+	ActiveSessions     int               `json:"active_sessions"`
+	Insertions         uint64            `json:"insertions"`
+	Hits               uint64            `json:"hits"`
+	Misses             uint64            `json:"misses"`
+	Evictions          uint64            `json:"evictions"`
+	MaxSessions        uint64            `json:"max_sessions"`
+	IdleTTLSeconds     int               `json:"idle_ttl_seconds"`
+
+	Enabled bool `json:"enabled"`
 }
 
 // Stats returns a point-in-time snapshot of the session store metrics.
 func (s *StickySessionWrapper) Stats() StickyStats {
 	m := s.store.Metrics()
+
+	s.mu.Lock()
+	results := make(map[string]uint64, len(s.resultCounts))
+	maps.Copy(results, s.resultCounts)
+	sources := make(map[string]uint64, len(s.sourceCounts))
+	maps.Copy(sources, s.sourceCounts)
+	s.mu.Unlock()
+
+	byEndpoint := make(map[string]int)
+	s.store.Range(func(item *ttlcache.Item[string, string]) bool {
+		byEndpoint[item.Value()]++
+		return true
+	})
+
 	return StickyStats{
-		Enabled:        true,
-		ActiveSessions: s.store.Len(),
-		Insertions:     m.Insertions,
-		Hits:           m.Hits,
-		Misses:         m.Misses,
-		Evictions:      m.Evictions,
-		MaxSessions:    s.cfg.MaxSessions,
-		IdleTTLSeconds: s.cfg.IdleTTLSeconds,
+		Enabled:            true,
+		ActiveSessions:     s.store.Len(),
+		Insertions:         m.Insertions,
+		Hits:               m.Hits,
+		Misses:             m.Misses,
+		Evictions:          m.Evictions,
+		MaxSessions:        s.cfg.MaxSessions,
+		IdleTTLSeconds:     s.cfg.IdleTTLSeconds,
+		Results:            results,
+		Sources:            sources,
+		SessionsByEndpoint: byEndpoint,
 	}
 }
 
