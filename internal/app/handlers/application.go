@@ -155,6 +155,8 @@ type Application struct {
 	server    *http.Server
 	errCh     chan error
 	StartTime time.Time
+	// capabilityWarned dedupes the missing-capability WARN per model+capability.
+	capabilityWarned sync.Map
 }
 
 // NewApplication creates a new Application instance with all required dependencies

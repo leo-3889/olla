@@ -295,9 +295,12 @@ func (p *openAIParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 		if contextLength == nil || *contextLength <= 0 {
 			contextLength = model.ContextWindow
 		}
+		engineCapabilities := boolCapabilities(model.Capabilities)
+
 		hasDetails := (model.Created != nil && *model.Created > 0) ||
 			model.OwnedBy != nil ||
-			(contextLength != nil && *contextLength > 0)
+			(contextLength != nil && *contextLength > 0) ||
+			len(engineCapabilities) > 0
 
 		if hasDetails {
 			details := &domain.ModelDetails{}
@@ -313,6 +316,10 @@ func (p *openAIParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 
 			if model.OwnedBy != nil && *model.OwnedBy != "" {
 				details.Publisher = model.OwnedBy
+			}
+
+			if len(engineCapabilities) > 0 {
+				details.EngineCapabilities = engineCapabilities
 			}
 
 			modelInfo.Details = details

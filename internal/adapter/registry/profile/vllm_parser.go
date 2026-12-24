@@ -61,6 +61,13 @@ func (p *vllmParser) Parse(data []byte) ([]*domain.ModelInfo, error) {
 			hasDetails = true
 		}
 
+		// Engine-declared feature map (radiance/vLLM forks advertise it under
+		// the OpenAI shape); the registry trusts it over name patterns.
+		if engineCapabilities := boolCapabilities(model.Capabilities); len(engineCapabilities) > 0 {
+			details.EngineCapabilities = engineCapabilities
+			hasDetails = true
+		}
+
 		if hasDetails {
 			modelInfo.Details = details
 		}

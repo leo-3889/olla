@@ -25,7 +25,9 @@ type UnifiedMemoryModelRegistry struct {
 	globalUnified     *xsync.Map[string, *domain.UnifiedModel]         // UnifiedID -> UnifiedModel (merged across endpoints)
 	endpoints         *xsync.Map[string, *domain.Endpoint]             // URL -> Endpoint mapping
 	modelEndpointSets *xsync.Map[string, *xsync.Map[string, struct{}]] // ModelID -> Set of endpoint URLs (cached for fast lookup)
+	listVersions      map[string]uint64                                // endpoint URL -> version of its newest model list
 	unificationMutex  sync.Mutex
+	listMutex         sync.Mutex     // guards listVersions; taken inside unificationMutex, never around it
 	unifyWG           sync.WaitGroup // tracks in-flight unifyModelsAsync goroutines
 }
 
@@ -112,6 +114,7 @@ func NewUnifiedMemoryModelRegistry(logger logger.StyledLogger, unificationConfig
 		globalUnified:       xsync.NewMap[string, *domain.UnifiedModel](),
 		endpoints:           xsync.NewMap[string, *domain.Endpoint](),
 		modelEndpointSets:   xsync.NewMap[string, *xsync.Map[string, struct{}]](),
+		listVersions:        make(map[string]uint64),
 	}
 }
 
@@ -135,7 +138,10 @@ func (r *UnifiedMemoryModelRegistry) RegisterModelsWithEndpoint(ctx context.Cont
 // RegisterModels overrides the base method to add unification
 func (r *UnifiedMemoryModelRegistry) RegisterModels(ctx context.Context, endpointURL string, models []*domain.ModelInfo) error {
 	// First, register models normally
-	if err := r.MemoryModelRegistry.RegisterModels(ctx, endpointURL, models); err != nil {
+	version, err := r.publishList(endpointURL, func() error {
+		return r.MemoryModelRegistry.RegisterModels(ctx, endpointURL, models)
+	})
+	if err != nil {
 		return err
 	}
 
@@ -149,7 +155,7 @@ func (r *UnifiedMemoryModelRegistry) RegisterModels(ctx context.Context, endpoin
 
 	// Then unify them
 	r.unifyWG.Go(func() {
-		r.unifyModelsAsync(ctx, endpointURL, models)
+		r.unifyModelsAsync(ctx, endpointURL, version, models)
 	})
 
 	return nil
@@ -162,10 +168,36 @@ func (r *UnifiedMemoryModelRegistry) WaitForUnification() {
 	r.unifyWG.Wait()
 }
 
+// publishList applies a change to an endpoint's base model list and numbers it. Both
+// happen under one lock so the highest version always matches the list the base holds.
+func (r *UnifiedMemoryModelRegistry) publishList(endpointURL string, apply func() error) (uint64, error) {
+	r.listMutex.Lock()
+	defer r.listMutex.Unlock()
+
+	if err := apply(); err != nil {
+		return 0, err
+	}
+	r.listVersions[endpointURL]++
+	return r.listVersions[endpointURL], nil
+}
+
+func (r *UnifiedMemoryModelRegistry) isNewestList(endpointURL string, version uint64) bool {
+	r.listMutex.Lock()
+	defer r.listMutex.Unlock()
+	return r.listVersions[endpointURL] == version
+}
+
 // unifyModelsAsync performs model unification in the background
-func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpointURL string, models []*domain.ModelInfo) {
+func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpointURL string, version uint64,
+	models []*domain.ModelInfo) {
 	r.unificationMutex.Lock()
 	defer r.unificationMutex.Unlock()
+
+	// Goroutines take the mutex in any order. A list that has been superseded, or whose
+	// endpoint has since been removed, must not undo the newer state.
+	if !r.isNewestList(endpointURL, version) {
+		return
+	}
 
 	// Get or create endpoint object
 	endpoint, exists := r.endpoints.Load(endpointURL)
@@ -189,6 +221,15 @@ func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpo
 	for _, unified := range unifiedModels {
 		modelGroups[unified.ID] = append(modelGroups[unified.ID], unified)
 	}
+
+	// The list just discovered is the endpoint's whole set: a model it no longer
+	// lists (an engine that swapped its resident model) must lose this endpoint, or
+	// lookups and aliases keep routing it to a host that answers 404 for it.
+	current := make(map[string]struct{}, len(modelGroups))
+	for id := range modelGroups {
+		current[id] = struct{}{}
+	}
+	r.dropEndpointFromUnified(endpointURL, current)
 
 	// Merge models across endpoints
 	for id, group := range modelGroups {
@@ -416,7 +457,10 @@ func (r *UnifiedMemoryModelRegistry) GetUnifiedStats(ctx context.Context) (Unifi
 // RemoveEndpoint overrides to clean up unified models
 func (r *UnifiedMemoryModelRegistry) RemoveEndpoint(ctx context.Context, endpointURL string) error {
 	// First remove from base registry
-	if err := r.MemoryModelRegistry.RemoveEndpoint(ctx, endpointURL); err != nil {
+	version, err := r.publishList(endpointURL, func() error {
+		return r.MemoryModelRegistry.RemoveEndpoint(ctx, endpointURL)
+	})
+	if err != nil {
 		return err
 	}
 
@@ -424,15 +468,31 @@ func (r *UnifiedMemoryModelRegistry) RemoveEndpoint(ctx context.Context, endpoin
 	r.unificationMutex.Lock()
 	defer r.unificationMutex.Unlock()
 
+	// The endpoint registered again while this waited: its newer list replaces the old one.
+	if !r.isNewestList(endpointURL, version) {
+		return nil
+	}
+
 	// The unifier keeps its own catalogue, which GetUnifiedModel falls back to for
 	// aliases. Leaving the endpoint in it would keep offering a host that is gone.
 	r.removeEndpointFromUnifier(ctx, endpointURL)
 
-	// Remove endpoint from all unified models
+	r.dropEndpointFromUnified(endpointURL, nil)
+
+	return nil
+}
+
+// dropEndpointFromUnified removes endpointURL from every published unified model whose
+// ID is not in keep (nil keeps none), deleting models left with no endpoint. Callers
+// hold unificationMutex.
+func (r *UnifiedMemoryModelRegistry) dropEndpointFromUnified(endpointURL string, keep map[string]struct{}) {
 	r.globalUnified.Range(func(id string, live *domain.UnifiedModel) bool {
 		// Copy-on-write: lock-free readers hold the published pointer, and
 		// RemoveEndpoint shifts elements inside the SourceEndpoints backing array.
 		if live.GetEndpointByURL(endpointURL) == nil {
+			return true
+		}
+		if _, kept := keep[id]; kept {
 			return true
 		}
 		model := live.Clone()
@@ -480,8 +540,6 @@ func (r *UnifiedMemoryModelRegistry) RemoveEndpoint(ctx context.Context, endpoin
 		}
 		return true
 	})
-
-	return nil
 }
 
 // dropBareNameSet forgets the cached endpoint set of the bare name "name:latest"

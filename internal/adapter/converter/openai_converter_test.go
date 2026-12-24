@@ -92,3 +92,30 @@ func TestOpenAIConverter_ConvertToFormat(t *testing.T) {
 		assert.Equal(t, "phi4:latest", response.Data[0].ID)
 	})
 }
+
+func TestOpenAIConverter_AdvertisesImageInput(t *testing.T) {
+	t.Parallel()
+	c := NewOpenAIConverter()
+	out, err := c.ConvertToFormat([]*domain.UnifiedModel{
+		{ID: "seer", Capabilities: []string{"text-generation", "vision"}},
+		{ID: "scribe", Capabilities: []string{"text-generation"}},
+	}, ports.ModelFilters{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := out.(OpenAIModelResponse).Data
+	byID := map[string]OpenAIModelData{}
+	for _, d := range data {
+		byID[d.ID] = d
+	}
+	seer := byID["seer"]
+	if seer.Capabilities == nil || !seer.Capabilities.Image || !seer.Capabilities.Vision {
+		t.Errorf("vision model must advertise image input, got %+v", seer.Capabilities)
+	}
+	if len(seer.InputModalities) != 2 || seer.InputModalities[1] != "image" {
+		t.Errorf("input_modalities = %v", seer.InputModalities)
+	}
+	if s := byID["scribe"]; s.Capabilities != nil || s.InputModalities != nil {
+		t.Errorf("text-only model must not advertise image input, got %+v", s)
+	}
+}

@@ -24,6 +24,9 @@ import (
 // are validated before the proxy accepts traffic, preventing "no healthy endpoints"
 // errors during the critical startup phase.
 type DiscoveryService struct {
+	// modelCapabilities mirrors the top-level config model_capabilities map
+	// (operator per-model declarations); installed once at wiring time.
+	modelCapabilities map[string][]string
 	config         *config.DiscoveryConfig
 	registryConfig *config.ModelRegistryConfig
 	healthChecker  *health.HTTPHealthChecker
@@ -62,6 +65,13 @@ func (s *DiscoveryService) Name() string {
 }
 
 // Start initialises discovery components
+// SetModelCapabilities installs the operator per-model capability
+// declarations (top-level config model_capabilities) for discovery-time
+// augmentation. Call at wiring time, before Start.
+func (s *DiscoveryService) SetModelCapabilities(caps map[string][]string) {
+	s.modelCapabilities = caps
+}
+
 func (s *DiscoveryService) Start(ctx context.Context) error {
 	s.logger.Info("Initialising discovery service")
 
@@ -152,6 +162,8 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 			return fmt.Errorf("failed to create profile factory: %w", err)
 		}
 		client := discovery.NewHTTPModelDiscoveryClient(profileFactory, s.logger, httpClient)
+		client.SetModelCapabilities(s.modelCapabilities)
+		client.SetCapabilityProbe(true)
 		discoveryConfig := discovery.DiscoveryConfig{
 			Interval:          s.config.ModelDiscovery.Interval,
 			Timeout:           s.config.ModelDiscovery.Timeout,

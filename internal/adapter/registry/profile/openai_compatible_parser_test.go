@@ -263,3 +263,87 @@ func TestOpenAIParser_ContextWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIParser_ParseCapturesEngineCapabilities(t *testing.T) {
+	t.Parallel()
+
+	parser := &openAIParser{}
+
+	// radiance advertises its own feature map on /v1/models; the 2026-10-14
+	// vision audit found the parsers discarding it, so the registry advertised
+	// a vision model as text-generation only.
+	response := `{
+		"object": "list",
+		"data": [
+			{
+				"id": "qwen4exp",
+				"object": "model",
+				"owned_by": "radiance",
+				"capabilities": {"image": true, "video": true}
+			}
+		]
+	}`
+
+	models, err := parser.Parse([]byte(response))
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	require.NotNil(t, models[0].Details, "a capabilities-only entry is metadata worth keeping")
+	require.NotNil(t, models[0].Details.EngineCapabilities)
+	assert.True(t, models[0].Details.EngineCapabilities["image"])
+	assert.True(t, models[0].Details.EngineCapabilities["video"])
+}
+
+func TestOpenAIParser_CapabilitiesWithNonBooleanEntries(t *testing.T) {
+	t.Parallel()
+
+	parser := &openAIParser{}
+
+	// Captured from a live radiance /v1/models on 2026-11-24. The feature map
+	// carries an array and a null next to the booleans; decoding the field
+	// strictly rejected the entire body, so the endpoint read as healthy with
+	// zero models and every fast/all request 404ed.
+	response := `{
+		"object": "list",
+		"data": [
+			{
+				"id": "qwen4exp",
+				"object": "model",
+				"owned_by": "radiance",
+				"capabilities": {
+					"chat": true, "tools": true, "reasoning": true, "grammar": true,
+					"image": true, "video": true, "logprobs": true,
+					"reasoning_efforts": ["none", "minimal", "low", "medium", "xhigh"],
+					"decision": null,
+					"speculative_decoding": "eagle3"
+				}
+			}
+		]
+	}`
+
+	models, err := parser.Parse([]byte(response))
+	require.NoError(t, err, "a capabilities value we do not understand must not reject the model list")
+	require.Len(t, models, 1)
+	require.NotNil(t, models[0].Details)
+
+	caps := models[0].Details.EngineCapabilities
+	require.NotNil(t, caps)
+	assert.True(t, caps["image"])
+	assert.True(t, caps["reasoning"])
+	_, arrayDeclared := caps["reasoning_efforts"]
+	assert.False(t, arrayDeclared, "an array is not a capability declaration")
+	_, nullDeclared := caps["decision"]
+	assert.False(t, nullDeclared, "a null is not a capability declaration")
+	assert.Len(t, caps, 7, "exactly the boolean declarations survive")
+}
+
+func TestOpenAIParser_CapabilitiesIsNotAnObject(t *testing.T) {
+	t.Parallel()
+
+	// Some servers advertise capabilities as a plain list of names. Nothing is
+	// declared in the shape this registry understands, but the models still have
+	// to come back.
+	models, err := (&openAIParser{}).Parse([]byte(`{"object":"list","data":[{"id":"m1","object":"model","capabilities":["vision"]}]}`))
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	assert.Nil(t, models[0].Details, "a non-object capabilities field declares nothing")
+}

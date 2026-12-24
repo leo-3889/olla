@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"slices"
 	"time"
 
 	"github.com/thushan/olla/internal/core/domain"
@@ -13,12 +14,32 @@ type OpenAIModelResponse struct {
 	Data   []OpenAIModelData `json:"data"`
 }
 
-// OpenAIModelData represents a single model in OpenAI format
+// OpenAIModelData represents a single model in OpenAI format. Capabilities and
+// InputModalities are extensions (omitted when the model takes text only): OpenAI's
+// list has no capability field, so clients that gate image upload read one of these.
+// The capabilities shape follows radiance's own /v1/models.
 type OpenAIModelData struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	OwnedBy string `json:"owned_by"`
-	Created int64  `json:"created"`
+	Capabilities    *OpenAICapabilities `json:"capabilities,omitempty"`
+	ID              string              `json:"id"`
+	Object          string              `json:"object"`
+	OwnedBy         string              `json:"owned_by"`
+	InputModalities []string            `json:"input_modalities,omitempty"`
+	Created         int64               `json:"created"`
+}
+
+// OpenAICapabilities advertises image input for a model or alias.
+type OpenAICapabilities struct {
+	Image  bool `json:"image"`
+	Vision bool `json:"vision"`
+}
+
+// ApplyImageInput stamps image-input support on d when caps (olla capability names)
+// include vision.
+func (d *OpenAIModelData) ApplyImageInput(caps []string) {
+	if slices.Contains(caps, "vision") {
+		d.Capabilities = &OpenAICapabilities{Image: true, Vision: true}
+		d.InputModalities = []string{"text", "image"}
+	}
 }
 
 // OpenAIConverter converts models to OpenAI-compatible format
@@ -60,10 +81,12 @@ func (c *OpenAIConverter) convertModel(model *domain.UnifiedModel) OpenAIModelDa
 		modelID = model.Aliases[0].Name
 	}
 
-	return OpenAIModelData{
+	data := OpenAIModelData{
 		ID:      modelID,
 		Object:  objectModel,
 		Created: time.Now().Unix(),
 		OwnedBy: "olla",
 	}
+	data.ApplyImageInput(model.Capabilities)
+	return data
 }
