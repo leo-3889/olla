@@ -30,7 +30,6 @@ func benchModelStats(n int) (map[string]ports.ModelStats, map[string]map[string]
 			AverageLatency:     int64(requests%97) * int64(time.Millisecond),
 			P95Latency:         int64(requests%97+40) * int64(time.Millisecond),
 			P99Latency:         int64(requests%97+90) * int64(time.Millisecond),
-			UniqueClients:      int64(i % 5),
 			LastRequested:      time.Now().Add(-time.Duration(i) * time.Minute),
 			RoutingHits:        requests,
 			RoutingMisses:      int64(i % 3),

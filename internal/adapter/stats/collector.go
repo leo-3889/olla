@@ -480,7 +480,7 @@ func (c *Collector) cleanup(now int64) {
 		slices.SortFunc(ages, func(a, b endpointAge) int {
 			return cmp.Compare(a.time, b.time)
 		})
-		remove := len(ages) - MaxTrackedEndpoints + 100
+		remove := len(ages) - MaxTrackedEndpoints
 		for i := 0; i < remove && i < len(ages); i++ {
 			c.endpoints.Delete(ages[i].url)
 		}
