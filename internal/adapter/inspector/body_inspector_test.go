@@ -943,6 +943,85 @@ func TestBodyInspector_ChunkedLimitBoundary(t *testing.T) {
 	}
 }
 
+// A chunked request declares no length, so it always starts on the small-body path. The model
+// must still be found when it follows more than MaxBodySize of messages.
+func TestBodyInspector_ChunkedModelAfterMessages(t *testing.T) {
+	t.Parallel()
+	const mib = 1024 * 1024
+	const prefix = `{"messages":[{"role":"user","content":"`
+	const suffix = `"}],"model":"Small"}`
+
+	tests := []struct {
+		name  string
+		size  int
+		model string
+	}{
+		{"model straddles the full-inspection limit", MaxBodySize + 5, "small"},
+		{"model past the full-inspection limit", MaxBodySize + len(suffix), "small"},
+		{"several times the limit", 5 * mib, "small"},
+		{"exactly the scan ceiling", modelScanSize, "small"},
+		{"model past the scan ceiling", modelScanSize + len(suffix), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bi, err := NewBodyInspector(&mockStyledLogger{})
+			require.NoError(t, err)
+
+			body := prefix + strings.Repeat("a", tt.size-len(prefix)-len(suffix)) + suffix
+			closer := &closeTracker{Reader: strings.NewReader(body)}
+			req := &http.Request{Body: closer, Header: make(http.Header), ContentLength: -1}
+			profile := domain.NewRequestProfile("/v1/chat/completions")
+
+			require.NoError(t, bi.Inspect(t.Context(), req, profile))
+			assert.Equal(t, tt.model, profile.ModelName)
+
+			got, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.True(t, body == string(got), "body must be restored byte-identical")
+			require.NoError(t, req.Body.Close())
+			assert.True(t, closer.closed)
+		})
+	}
+}
+
+// Once the model is known there is no reason to buffer the rest of a chunked body.
+func TestBodyInspector_ChunkedModelFirstStopsEarly(t *testing.T) {
+	t.Parallel()
+	bi, err := NewBodyInspector(&mockStyledLogger{})
+	require.NoError(t, err)
+
+	body := `{"model":"small","messages":"` + strings.Repeat("a", 5*MaxBodySize) + `"}`
+	cr := &countingReader{r: strings.NewReader(body)}
+	req := &http.Request{Body: io.NopCloser(cr), Header: make(http.Header), ContentLength: -1}
+	profile := domain.NewRequestProfile("/v1/chat/completions")
+
+	require.NoError(t, bi.Inspect(t.Context(), req, profile))
+	assert.Equal(t, "small", profile.ModelName)
+	assert.LessOrEqual(t, cr.n, MaxBodySize+peekWindow)
+}
+
+// A client that drops during the long scan must not look like one that finished: the error has
+// to reach the proxy after the bytes already read, whether or not the length was declared.
+func TestBodyInspector_LargeScanKeepsReadError(t *testing.T) {
+	t.Parallel()
+	prefix := `{"messages":"` + strings.Repeat("a", 2*MaxBodySize)
+
+	for _, length := range []int64{-1, 3 * MaxBodySize} {
+		bi, err := NewBodyInspector(&mockStyledLogger{})
+		require.NoError(t, err)
+		req := &http.Request{
+			Body:          io.NopCloser(&errAfterReader{data: []byte(prefix), err: io.ErrUnexpectedEOF}),
+			Header:        make(http.Header),
+			ContentLength: length,
+		}
+		require.NoError(t, bi.Inspect(t.Context(), req, domain.NewRequestProfile("/x")))
+
+		got, rerr := io.ReadAll(req.Body)
+		assert.True(t, prefix == string(got), "consumed prefix must reach downstream (length %d)", length)
+		assert.ErrorIs(t, rerr, io.ErrUnexpectedEOF, "read error must propagate (length %d)", length)
+	}
+}
+
 // errAfterReader returns data, then err once and EOF after, mimicking a client that drops mid-body.
 type errAfterReader struct {
 	data []byte

@@ -175,6 +175,11 @@ func (bi *BodyInspector) Inspect(ctx context.Context, r *http.Request, profile *
 	if modelName != "" {
 		profile.ModelName = modelName
 		bi.logger.Debug("Extracted model name from request body", "model", modelName)
+	} else if r.ContentLength < 0 && int64(len(restored)) == bi.maxBodySize {
+		// A chunked body declares no length, so one that fills the limit may well continue, with
+		// the model still to come. Scan on as if it had been declared large.
+		bi.inspectLarge(r, profile)
+		return nil
 	}
 
 	// Detect required capabilities from the request
@@ -291,6 +296,20 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
+// errRecorder remembers the error, other than EOF, that ended reading from r.
+type errRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		e.err = err
+	}
+	return n, err
+}
+
 // inspectLarge scans r.Body for the top-level "model" key using a TeeReader so every byte read
 // is captured for restoration, with token-level iteration that skips large nested values
 // without buffering them. This handles "messages" (with large base64 images) preceding "model".
@@ -301,15 +320,22 @@ func (bi *BodyInspector) inspectLarge(r *http.Request, profile *domain.RequestPr
 	// once the deferred Reset()/Put() runs.
 	captured := &bytes.Buffer{}
 	origBody := r.Body
-	tee := io.TeeReader(io.LimitReader(origBody, modelScanSize), captured)
+	src := &errRecorder{r: origBody}
+	tee := io.TeeReader(io.LimitReader(src, modelScanSize), captured)
 
 	modelName := extractTopLevelModelFieldFromReader(tee)
 
 	// Restore body: bytes the decoder read (captured via TeeReader) + remaining original body.
 	// The decoder may have stopped before the limit, so origBody still holds the unconsumed tail.
 	// readCloser ensures Close() propagates to origBody to drain the connection and avoid leaks.
+	// A read error is replayed rather than left to origBody, which may report it only once: a
+	// client that dropped mid-scan would otherwise look like one that finished.
+	rest := io.Reader(origBody)
+	if src.err != nil {
+		rest = errReader{err: src.err}
+	}
 	r.Body = readCloser{
-		Reader: io.MultiReader(bytes.NewReader(captured.Bytes()), origBody),
+		Reader: io.MultiReader(bytes.NewReader(captured.Bytes()), rest),
 		Closer: origBody,
 	}
 
