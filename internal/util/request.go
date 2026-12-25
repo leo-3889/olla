@@ -57,7 +57,7 @@ func GetClientIP(r *http.Request, trustProxyHeaders bool, trustedCIDRs []*net.IP
 	}
 
 	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		// ponytail: rightmost = the IP the trusted proxy observed its upstream connect
+		// Rightmost = the IP the trusted proxy observed its upstream connect
 		// from. Leftmost is fully attacker-controlled; using it allows rate-limit
 		// bypass by prepending fake XFF entries.
 		parts := strings.Split(ip, ",")

@@ -1010,19 +1010,19 @@ metrics_source:
     url: http://influxdb:8086      # docker-internal DNS; host-published ports are NOT supported
     org: grafana_org_name
     token_env: INFLUX_TOKEN        # NAME of the env var holding the API token
-    bucket: llm/metrics            # runtime + power series (ollametrics)
+    bucket: llm/metrics            # runtime + power series
     costs_bucket: llm/costs        # cost rollups (default: bucket)
     stale_after: 60s               # tile staleness threshold on sample age
     token_lookback: 180d           # lifetime-tokens column window (default 180d = llm/metrics retention)
     power_attribution:             # olla endpoint -> power_target_id measuring its box
-      halogen-395: plug-395
-      radiance-qfn: plug-box
-    gpu_endpoints: [radiance-gpus, radiance-gpus-128]  # Influx endpoint tags carrying GPU device series
+      gpu-a: meter-a
+      gpu-b: meter-b
+    gpu_endpoints: [exporter-a, exporter-b]  # Influx endpoint tags carrying GPU device series
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `mode` | `sampler`: olla scrapes each endpoint's `/metrics` itself (the `runtime_metrics` blocks per endpoint). `influx`: read the canonical `llm_runtime` series written by the ollametrics stack, so dashboard and Grafana show one truth. |
+| `mode` | `sampler`: olla scrapes each endpoint's `/metrics` itself (the `runtime_metrics` blocks per endpoint). `influx`: read the `llm_runtime` series that an external collector (named `ollametrics` in the API) writes to InfluxDB, so the dashboard and Grafana show the same figures. That collector is not part of this repository. |
 | `influx.token_env` | The token is referenced by environment-variable name; it never lives in the YAML. Missing variable at startup logs an error and keeps the sampler - the gateway never fails to boot over metrics plumbing. |
 | `influx.power_attribution` | Maps endpoints to the meter measuring them; enables the dashboard Power section. Power is attributed per meter, never guessed from a device list. |
 | `influx.gpu_endpoints` | List of endpoint tags of the GPU device targets in Influx (one per GPU exporter node); empty disables the dashboard GPU section. Rows group by endpoint+device because device tags collide across boxes. |

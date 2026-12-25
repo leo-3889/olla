@@ -146,7 +146,7 @@ type ratioAggregate struct {
 // appendWindowed appends a sample and drops anything outside the reporting
 // period (today).
 //
-// ponytail: retention is a day of samples now (~8.6k per series at the 10s
+// Retention is a day of samples now (~8.6k per series at the 10s
 // cadence, a few MB over a small fleet). Fold running count/sum/max since
 // midnight instead of retaining samples if that ever becomes the problem.
 func appendWindowed(samples []runtimeSample, at time.Time, value float64) []runtimeSample {

@@ -9,7 +9,7 @@ keywords: olla fork, least-load, sticky sessions, busy grading, retry_on_status,
 This page covers what is specific to the fork: building it, turning its features on, and checking
 that they work. The other pages describe Olla in general. For why the fork exists and what it
 changes without configuration, see the
-[README](https://github.com/leo-3889/olla#why-this-fork-exists).
+[README](https://github.com/leo-3889/olla#why-it-exists).
 
 ## Build it
 

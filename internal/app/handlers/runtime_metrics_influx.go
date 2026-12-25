@@ -1440,7 +1440,7 @@ type counterStat struct {
 //     interval reads 0, because nothing running is what was last seen.
 //
 // A reset drops that interval's delta from every part - negative throughput
-// does not exist. ponytail: sorts <= ~70 points per field per cycle instead
+// does not exist. This sorts <= ~70 points per field per cycle instead
 // of folding them streaming; the window is bounded by influxStatsRange.
 func (s *influxSeries) counterStats(field string) counterStat {
 	pts := s.counters[field]

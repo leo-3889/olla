@@ -1,3 +1,7 @@
+> [!NOTE]
+> This is upstream's README, kept unchanged below. You are looking at an independent fork:
+> [what it adds and how to use it](.github/README.md).
+
 <div align="center">
     <img src="assets/images/banner.png" width="480" height="249" alt="Olla - Smart LLM Load Balancer & Proxy" />
   <p>

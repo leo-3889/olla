@@ -305,7 +305,7 @@ dashboard:
 # Dashboard metric source. Default (absent or mode: sampler): the embedded
 # dashboard's runtime tiles come from olla's own /metrics scraper (see the
 # per-endpoint runtime_metrics blocks). Set mode: influx to read the
-# canonical series written by the ollametrics stack instead - then the
+# series an external collector writes to InfluxDB instead - then the
 # Power/Cost/GPU dashboard sections exist too. The Influx token is never
 # written here; token_env names an environment variable of this container.
 # Example (docker-internal URL only; host-published Influx ports are not
@@ -327,6 +327,6 @@ dashboard:
 #                              # 180d = llm/metrics retention). NOT the cost rollups -
 #                              # those are a lossy downstream derivation.
 #       power_attribution:
-#         halogen-395: plug-395
-#         radiance-9700-64: plug-box
-#       gpu_endpoints: [radiance-gpus]
+#         gpu-a: meter-a
+#         gpu-b: meter-b
+#       gpu_endpoints: [gpu-exporter]

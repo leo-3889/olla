@@ -137,7 +137,7 @@ func (a *Application) unifiedModelsHandler(w http.ResponseWriter, r *http.Reques
 	// only models from healthy endpoints are shown when include_unavailable=false.
 
 	// Append alias entries (virtual models) with union-of-carriers capabilities.
-	// ponytail: when an endpoint filter is active, skip alias injection —
+	// When an endpoint filter is active, skip alias injection —
 	// alias rows span endpoints the client excluded; filtering them correctly
 	// requires per-carrier endpoint resolution, which is over-engineering for
 	// a rare query shape. The honest response is: no alias rows under filter.

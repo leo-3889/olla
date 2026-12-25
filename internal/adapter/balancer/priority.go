@@ -23,9 +23,8 @@ import (
 // The tier tie-break used to be a weighted coin flip. With equal weights an
 // independent draw per request clumps: a burst can sit 70/30 across two nodes
 // for minutes, and sticky sessions then lock the clump in for the whole affinity
-// TTL. Measured on the live fleet 2026-10-19 over one container lifetime:
-// 7288 requests on radiance-9700-64 vs 1040 on radiance-9700-128, both prio
-// 100, both healthy.
+// TTL. Measured on two identical healthy nodes over one process lifetime:
+// 7288 requests against 1040.
 type PrioritySelector struct {
 	statsCollector ports.StatsCollector
 
