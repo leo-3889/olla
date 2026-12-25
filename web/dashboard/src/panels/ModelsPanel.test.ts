@@ -163,6 +163,26 @@ describe('ModelsPanel trim (discovery-only)', () => {
     expect(familyRows[1]).toContain('unknown');
   });
 
+  // A repeated name used to throw each_key_duplicate and leave the loading
+  // skeleton pulsing for good.
+  it('renders a name that is listed twice', async () => {
+    component = mount(ModelsPanel, { target: document.body });
+    flushSync();
+    const twice = { name: 'same-name', endpoints: ['gpu-a'], last_seen_at: new Date().toISOString() };
+    await refreshWith(
+      {
+        model_groups: [
+          { family: 'unknown', model_count: 3, endpoints: ['gpu-a'], models: [twice, { ...twice, type: 'alias' }, { ...twice, name: 'other' }] },
+        ],
+      },
+      () => expect(models.data?.model_groups?.[0].model_count).toBe(3)
+    );
+    expect(document.querySelector('.table-loading')).toBeNull();
+    const names = [...document.querySelectorAll('td.col-sticky strong')].map((e) => e.textContent);
+    expect(names.filter((n) => n === 'same-name')).toHaveLength(2);
+    expect(names).toContain('other');
+  });
+
   it('falls back to the flat recent_models shape when no groups are present', async () => {
     component = mount(ModelsPanel, { target: document.body });
     flushSync();

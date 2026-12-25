@@ -273,6 +273,48 @@ func TestAliasUnion_StatusModels(t *testing.T) {
 	assert.ElementsMatch(t, []string{"model-a", "model-b"}, aliasSummary.Aliases)
 }
 
+// An alias may have the name of a model. Every listing must still show the name
+// once: the dashboard's table keys its rows by it.
+func TestAliasNamedLikeModelIsListedOnce(t *testing.T) {
+	ctx := t.Context()
+	unified := []*domain.UnifiedModel{{
+		ID:              "model-a",
+		SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: "http://node-a:8000", EndpointName: "node-a"}},
+	}}
+	app := &Application{
+		logger: &mockStyledLogger{},
+		aliasResolver: registry.NewAliasResolver(map[string][]string{
+			"model-a": {"model-a"}, "fast": {"model-a"},
+		}, &mockStyledLogger{}),
+		modelRegistry: &mockUnifiedGetterRegistry{mockFullModelRegistry: &mockFullModelRegistry{}, unifiedModels: unified},
+		repository: &mockEndpointRepo{endpoints: []*domain.Endpoint{
+			{Name: "node-a", URLString: "http://node-a:8000", Status: domain.StatusHealthy},
+		}},
+	}
+
+	var status, openAI, unifiedIDs []string
+	for _, m := range app.appendAliasModelSummaries(ctx, []ModelSummary{{Name: "model-a", Params: "8B"}}) {
+		status = append(status, m.Name)
+	}
+	oa, ok := app.appendAliasesToModelResponse(ctx, converter.OpenAIModelResponse{
+		Data: []converter.OpenAIModelData{{ID: "model-a"}},
+	}, unified).(converter.OpenAIModelResponse)
+	require.True(t, ok)
+	for _, m := range oa.Data {
+		openAI = append(openAI, m.ID)
+	}
+	un, ok := app.appendAliasesToModelResponse(ctx, converter.UnifiedModelResponse{
+		Data: []converter.UnifiedModelData{{ID: "model-a"}},
+	}, unified).(converter.UnifiedModelResponse)
+	require.True(t, ok)
+	for _, m := range un.Data {
+		unifiedIDs = append(unifiedIDs, m.ID)
+	}
+	for listing, names := range map[string][]string{"status": status, "openai": openAI, "unified": unifiedIDs} {
+		assert.Equal(t, []string{"model-a", "fast"}, names, listing)
+	}
+}
+
 // mockUnifiedGetterRegistry extends mockFullModelRegistry with GetUnifiedModels
 // so it satisfies the unifiedModelsGetter interface used by the status handler.
 type mockUnifiedGetterRegistry struct {

@@ -98,13 +98,29 @@ func (a *Application) appendAliasesToModelResponse(ctx context.Context, response
 
 	switch resp := response.(type) {
 	case converter.UnifiedModelResponse:
-		resp.Data = append(resp.Data, a.aliasUnifiedData(index, epNames)...)
+		resp.Data = appendNew(resp.Data, a.aliasUnifiedData(index, epNames), func(m *converter.UnifiedModelData) string { return m.ID })
 		return resp
 	case converter.OpenAIModelResponse:
-		resp.Data = append(resp.Data, a.aliasOpenAIData(index)...)
+		resp.Data = appendNew(resp.Data, a.aliasOpenAIData(index), func(m *converter.OpenAIModelData) string { return m.ID })
 		return resp
 	}
 	return response
+}
+
+// appendNew appends the aliases whose name is not listed yet. An alias may carry
+// the name of a model ("m: [m]"); clients take names as unique, and the model's
+// own entry says more.
+func appendNew[T any](listed, aliases []T, name func(*T) string) []T {
+	seen := make(map[string]struct{}, len(listed))
+	for i := range listed {
+		seen[name(&listed[i])] = struct{}{}
+	}
+	for i := range aliases {
+		if _, ok := seen[name(&aliases[i])]; !ok {
+			listed = append(listed, aliases[i])
+		}
+	}
+	return listed
 }
 
 func (a *Application) aliasUnifiedData(index map[string]*liveModelIndex, epNames map[string]string) []converter.UnifiedModelData {
@@ -193,12 +209,14 @@ func (a *Application) appendAliasModelSummaries(ctx context.Context, allModels [
 
 	index := buildLiveModelIndex(unified, healthyMap)
 
-	for _, name := range a.aliasResolver.Names() {
+	aliasNames := a.aliasResolver.Names()
+	aliases := make([]ModelSummary, 0, len(aliasNames))
+	for _, name := range aliasNames {
 		carriers := a.aliasResolver.GetActualModels(name)
 		caps, eps := aliasUnion(carriers, index)
 		epList := resolveEndpointNames(eps, epNames)
 
-		allModels = append(allModels, ModelSummary{
+		aliases = append(aliases, ModelSummary{
 			Name:         name,
 			Type:         "alias",
 			Endpoints:    epList,
@@ -206,5 +224,5 @@ func (a *Application) appendAliasModelSummaries(ctx context.Context, allModels [
 			Capabilities: caps,
 		})
 	}
-	return allModels
+	return appendNew(allModels, aliases, func(m *ModelSummary) string { return m.Name })
 }

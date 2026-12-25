@@ -100,6 +100,17 @@
     return `model-${stableId(m.name)}`;
   }
 
+  // A repeated each-key throws and blanks the whole panel, so a name that is
+  // listed twice in a group gets a suffix instead of being trusted as unique.
+  function withKeys(rows: ModelRow[]): { key: string; m: ModelRow }[] {
+    const seen = new Map<string, number>();
+    return rows.map((m) => {
+      const n = seen.get(m.name) ?? 0;
+      seen.set(m.name, n + 1);
+      return { key: n ? `${m.name}#${n}` : m.name, m };
+    });
+  }
+
   const orderedGroups = $derived(groupOrder(groups));
 
   // Empty rows literal typed against ModelRow so the generic table infers
@@ -155,7 +166,7 @@
               <span class="family-count">{group.model_count} model{group.model_count === 1 ? '' : 's'} · {group.endpoints.length} endpoint{group.endpoints.length === 1 ? '' : 's'}</span>
             </th>
           </tr>
-          {#each sorted as m (m.name)}
+          {#each withKeys(sorted) as { key, m } (key)}
             <tr id={domId(m)}>
               <td class="col-sticky">
                 <strong>{m.name}</strong>
