@@ -22,7 +22,10 @@ func (a *Application) endpointMaps(ctx context.Context) (healthy map[string]bool
 	names = make(map[string]string, len(endpoints))
 	for _, ep := range endpoints {
 		names[ep.URLString] = ep.Name
-		if ep.Status == domain.StatusHealthy {
+		// A serving endpoint can be BUSY (in-flight) or WARMING and both are
+		// routable: a status==healthy check made every actively-generating
+		// endpoint disappear from alias unions and model listings.
+		if ep.Status.IsRoutable() {
 			healthy[ep.URLString] = true
 		}
 	}

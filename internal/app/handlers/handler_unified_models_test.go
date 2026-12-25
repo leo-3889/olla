@@ -533,3 +533,41 @@ func TestUnifiedModelsHandler_OllamaCapabilitiesListVision(t *testing.T) {
 	assert.NotContains(t, all["mistral-small3.2:24b"], "vision", "a host with no capabilities field is unchanged")
 	assert.NotContains(t, all["mistral-small3.2:24b"], "function_calling")
 }
+
+// TestFilterModelsByHealthIncludesBusy pins the 2026-12-07 fix: a BUSY
+// (in-flight) endpoint is routable, so a model it serves must survive this
+// filter (it used to vanish the moment it started generating).
+func TestFilterModelsByHealthIncludesBusy(t *testing.T) {
+	busyURL, _ := url.Parse("http://busy:8000")
+	repo := &mockRepository{endpoints: []*domain.Endpoint{{
+		Name:      "busy",
+		URL:       busyURL,
+		URLString: busyURL.String(),
+		Status:    domain.StatusBusy,
+	}}}
+	a := &Application{repository: repo}
+	models := []*domain.UnifiedModel{{
+		ID:              "ds41",
+		SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: busyURL.String()}},
+	}}
+	got, err := a.filterModelsByHealth(context.Background(), models)
+	require.NoError(t, err)
+	require.Len(t, got, 1, "model on a BUSY endpoint must survive the listing filter")
+	assert.Equal(t, "ds41", got[0].ID)
+}
+
+// TestEndpointMapsIncludesBusy pins the alias-union half of the same fix:
+// endpointMaps feeds alias availability, so BUSY endpoints must count there too.
+func TestEndpointMapsIncludesBusy(t *testing.T) {
+	busyURL, _ := url.Parse("http://busy:8000")
+	repo := &mockRepository{endpoints: []*domain.Endpoint{{
+		Name:      "busy",
+		URL:       busyURL,
+		URLString: busyURL.String(),
+		Status:    domain.StatusBusy,
+	}}}
+	a := &Application{repository: repo}
+	healthy, names := a.endpointMaps(context.Background())
+	assert.True(t, healthy[busyURL.String()], "BUSY endpoint must be in the alias-union healthy set")
+	assert.Equal(t, "busy", names[busyURL.String()])
+}

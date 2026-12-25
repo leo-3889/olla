@@ -195,21 +195,25 @@ func (a *Application) parseUnifiedModelsQuery(qry url.Values) (ports.ModelFilter
 	return filters, includeUnavailable, nil
 }
 
-// filterModelsByHealth filters models to only include those from healthy endpoints
+// filterModelsByHealth filters models to only include those from routable endpoints
 func (a *Application) filterModelsByHealth(ctx context.Context, models []*domain.UnifiedModel) ([]*domain.UnifiedModel, error) {
-	// Get healthy endpoints
-	healthyEndpoints, err := a.repository.GetHealthy(ctx)
+	// GetAll + IsRoutable, not GetHealthy: BUSY (in-flight) and WARMING endpoints
+	// are routable, and a status==healthy only filter made models vanish from
+	// this listing exactly while they were generating.
+	endpoints, err := a.repository.GetAll(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create a map of healthy endpoint URLs for fast lookup
+	// Create a map of routable endpoint URLs for fast lookup
 	healthyMap := make(map[string]bool)
-	for _, ep := range healthyEndpoints {
-		healthyMap[ep.URLString] = true
+	for _, ep := range endpoints {
+		if ep.Status.IsRoutable() {
+			healthyMap[ep.URLString] = true
+		}
 	}
 
-	// Filter models to only include those from healthy endpoints
+	// Filter models to only include those from routable endpoints
 	filteredModels := make([]*domain.UnifiedModel, 0)
 	for _, model := range models {
 		hasHealthyEndpoint := false
