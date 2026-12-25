@@ -24,8 +24,9 @@ On each request, Olla computes a **session key** from one of the configured key 
 
 - **Hit**: the pinned backend is still routable; the request is sent there and the TTL is refreshed.
 - **Miss**: no entry exists; the request is forwarded to the underlying balancer, and the selected backend is stored.
-- **Repin**: an entry exists but the pinned backend is no longer routable; the underlying balancer selects a new backend and the entry is overwritten.
-- **Disabled**: no key source produced a usable key (e.g. no `X-Olla-Session-ID` header and no other sources configured); the request is passed through to the underlying balancer without recording anything.
+- **Bypass**: the pinned backend cannot serve this turn; another one takes over, and the pin is kept for up to 2 minutes in case it returns.
+- **Repin**: the pinned backend stayed away longer than that; the pin moves to the backend that took over.
+- **No key**: no key source produced a usable key (e.g. no `X-Olla-Session-ID` header and no other sources configured); the request is passed through to the underlying balancer without recording anything.
 
 ```mermaid
 sequenceDiagram

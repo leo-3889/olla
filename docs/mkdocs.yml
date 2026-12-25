@@ -136,6 +136,7 @@ nav:
         - vs LiteLLM: compare/litellm.md
         - vs LocalAI: compare/localai.md
   - Getting Started:
+      - Using This Fork: getting-started/fork.md
       - Installation: getting-started/installation.md
       - Quick Start: getting-started/quickstart.md
       - Configuration: configuration/overview.md

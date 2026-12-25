@@ -1,68 +1,98 @@
-# olla — fork
+# Olla (fork)
 
-Fork of [thushan/olla](https://github.com/thushan/olla), rebased onto upstream `v0.2.0`
-(`5e91c8c6`, 2026-11-24). `main` here = upstream plus our production hardening and features
-(count them with `git rev-list --count upstream/main..main`), developed against a live
-6-endpoint GPU fleet (vLLM/radiance, llama.cpp, ComfyUI,
-TTS/STT voice lanes) running 24/7 for weeks.
+An independent fork of [thushan/olla](https://github.com/thushan/olla), a proxy and load balancer
+for LLM backends. It is based on upstream `v0.2.0` plus later upstream fixes. For what Olla is and
+how its core works, read the [upstream README](readme.md); this file covers only what differs.
 
-For the project itself (what olla is, quick start, concepts), see
-[upstream README](https://github.com/thushan/olla#readme).
-This file documents **what the fork adds** and **where it lives**.
+**[How to build, configure and check this fork](docs/content/getting-started/fork.md)**
 
-## What's on `main` vs upstream
+## Why this fork exists
 
-| Area | What the fork adds |
+Upstream Olla routes well when any backend can serve any request equally. This fork is for a small
+group of self-hosted GPU machines that serve long agent conversations, where that is not true:
+
+- **Moving a conversation is expensive.** The backend that answered the last turn has the prompt
+  cached. Another one has to process it again, which takes minutes at 100k tokens. The fork keeps
+  each conversation on its backend, however long it gets.
+- **Connection counts do not show how busy a GPU is.** One long prompt can fill an engine that
+  holds a single connection. The fork asks the engines for their load before placing a new
+  conversation.
+- **A busy backend is not a broken one.** The fork keeps sending work to slow or queueing machines
+  instead of treating them as down, and can try another backend when one refuses a request.
+- **Backends change models while running.** The fork notices when a model is swapped, and an alias
+  follows whichever of its models is loaded.
+- **Operators need numbers.** Tokens, speed, queue, power and cost per machine and per model are on
+  the built-in dashboard, and a missing measurement shows as a dash, never as zero.
+
+If you run one backend, or short stateless requests, use upstream.
+
+## What it adds
+
+| Area | Addition |
 |---|---|
-| **Routing / dispatch** | Smooth weighted round-robin tier rotation (replaces weighted-random coin-flip; equal twins split 50/50, recovered endpoints pay back deficit) · per-conversation sticky key (`first_user_message`, Anthropic top-level system folded) replacing prompt-template keys that pinned whole agents · pins survive endpoint blips (no KV-affinity loss) · startup validation of `key_sources` (unknown name = boot error) · `key_scan_bytes` for bodies behind multi-KB system prompts |
-| **Failover** | `proxy.retry_on_status` — backend 429/503 rotates to the next endpoint **before any byte reaches the client** (buffering writer; flush = commit; idempotency + response-started suppressions verbatim; exhaustion passes the refusal through honestly) |
-| **Health** | Health modes incl. model-mode verdicts · `check_timeout` made effective per probe (was capped by a shared 5 s client) · load-aware `Busy` grading (`proxy.busy_queue_depth`) from live engine queue depth · **Busy stays routable** (graded weights 1.0/0.3/0.1 in dispatch; healthy-only dispatch turned load into 404 storms) · probe-429 classification · capability-WARN log-once |
-| **Runtime metrics** | Sampler with per-backend dialect registry (vllm / radiance / llamacpp; add-a-dialect = one file, e2e-proven) · explicit runtime kinds (name heuristics deleted) · honest idle/opt-out semantics |
-| **Embedded dashboard** | `metrics_source: sampler\|influx` — runtime envelope, power (plug meters), cost (EUR rollups) and GPU sections served from InfluxDB with source/age honesty badges · per-endpoint generation/prefill trend chart with per-endpoint history rings · Tokens (lifetime) column (exact lifetime sums from cost rollups; unmetered endpoints render an honest dash, never a fake 0) · ETag/304 semantics, negative-cache hygiene, degraded-shell rendering |
-| **Vision + audio** | Anthropic-format image pass-through (was a silent drop) · registry-visible capabilities for engines that advertise none (per-model config map + health probe, stamped only on live models) · audio vocabulary (`audio-speech` / `audio-transcription`) · multipart model-field routing · 413 cap over the model-scan ceiling |
-| **Access** | `dashboard.gate_internal_api` wiring (default OFF = byte-identical): CIDR + Host policy over `/internal/*` (health exempt) + `/version` |
-| **Quality / CI** | Full-repo `golangci-lint` v2 at 0 issues, `betteralign`, windows/darwin builds green · `Dockerfile.test` with a **test stage inside the image build** (a successful build IS the proof the suite ran) · ~120 new tests incl. full-mux route-wiring, fake-dialect e2e, red-proven regression tests |
+| **Load balancing** | `least-load` strategy that asks each engine for its load · even rotation between backends of equal priority |
+| **Sticky sessions** | One key per conversation, taken from its first user message · works for long prompts · short outages do not move a conversation |
+| **Failover** | `retry_on_status`: try the next backend on chosen status codes, before any byte reaches the client |
+| **Health** | `busy` grading from the engine's queue, still routable · optional overall status based on the models you care about |
+| **Models** | Aliases appear in model lists with what they support · image and audio support, including Anthropic image messages |
+| **Dashboard** | Engine speed, cache and queue · per-model figures since start · power, cost and GPU views from InfluxDB |
+| **Access** | `gate_internal_api`: apply the dashboard's address and host rules to `/internal/*` and `/version` |
 
-Every new knob ships **default-off / byte-identical** to upstream behaviour.
+## What behaves differently without any configuration
 
-## Feature snapshots (tags)
+Most additions are off until you enable them. These are not:
 
-Each is a `main`-based tag, gate-green (`go test -race`,
-gofmt/vet, golangci v2 on touched scope), and maps to upstream issues.
+- Endpoints are health-checked on a 5 second cycle; upstream uses 30 seconds. An endpoint's own
+  `check_interval` still applies when it is longer.
+- The `priority` strategy rotates evenly between equal backends; upstream picks at random by weight.
+- Status and `endpoints_up` count busy endpoints as up.
+- An unknown name in `sticky_sessions.key_sources` stops startup instead of being ignored.
+- With `runtime_metrics` enabled on an endpoint, it is marked busy from 8 queued
+  requests (`proxy.busy_queue_depth`, `0` turns this off).
 
-| Tag | Feature | Upstream issue |
-|---|---|---|
-| `pr-snapshot-balancer-tier-rotation` | SWRR tier rotation + tie-break + drift prune | #84 |
-| `pr-snapshot-sticky-conversation-key` | conversation-keyed sticky + pin persistence + stats | #216 #226 |
-| `pr-snapshot-health-load-aware` | Busy grading + effective check_timeout + routable dispatch | #216 #226 #166 |
-| `pr-snapshot-retry-on-status` | rotate on backend 429/503 before first byte | #193 |
-| `pr-snapshot-gate-internal-api` | gate the operational API behind one access policy | #214 |
-| `pr-snapshot-anthropic-vision` | Anthropic image blocks + registry-visible vision | #115 |
+## Relation to upstream
 
-**Active branches**: `main`. `feature/shepherd` carries the parked WOL / idle-shutdown
-shepherd (internal API, dashboard panel, `scripts/shepherd-watch` sidecar):
-`git merge feature/shepherd` restores it, re-checked against `main` with `git merge-tree`
-(0 conflict hunks), and nothing on `main` serves `/internal/shepherd`.
-`feat/upstream-v0.2.0` and its worktree `~/olla-fork/wt-v020` are both gone: that line was
-the pre-rebase `main`; its tip `1f1650e0` is named by the tag `pre-rebase/main-20261124`, and
-the uncommitted state it carried is `stash@{0}` plus `~/olla-fork/wt-v020-worktree.tar.gz`.
-The old rebase line `rebase/v0.2.0` is gone on purpose: its tip `12a7f127` is an ancestor of
-`main`, so it is history now rather than a ref.
-Branches retired during the rebase were archived, not dropped:
-`~/olla-fork/archived-branches-20261124.bundle`, 21 refs, `git bundle verify` clean.
+`main` is upstream's history with the fork's commits on top, one per feature or topic:
 
-## Gates (fork-pinned)
-
-Containers only; as your uid (root false-fails the envresolver test):
-
-```
-docker run --rm -u $(id -u):$(id -g) -e HOME=/home/build -v $PWD/.gocache:/home/build \
-  -v $PWD:/app -v olla-gomod:/go/pkg/mod -w /app -e GOFLAGS=-buildvcs=false \
-  golang:1.27-bookworm go test -race -short -count=1 ./...
-
-docker run --rm -u $(id -u):$(id -g) -v $PWD:/app -w /app/web/dashboard \
-  oven/bun:1.3.5 sh -c "bun run test && bun run check"
+```bash
+git remote add upstream https://github.com/thushan/olla.git && git fetch upstream
+git log --oneline upstream/main..main
 ```
 
-Web note: the real-timer test class needs the 15 s vitest ceiling (in `main`);
-under parallel container load expect flakes — authoritative runs are solo.
+`main` is rebased when upstream moves, so its history can be rewritten: pin a commit if you depend
+on it. There are no releases or container images of the fork. Upstream's installer, `go install`
+command and `ghcr.io/thushan/olla` images give you upstream, without these changes.
+
+The `pr/*` branches hold earlier, single-feature versions based on older upstream code:
+
+| Branch | Upstream issues |
+|---|---|
+| `pr/balancer-tier-rotation` | [84](https://github.com/thushan/olla/issues/84) |
+| `pr/sticky-conversation-key` | [216](https://github.com/thushan/olla/issues/216), [226](https://github.com/thushan/olla/issues/226) |
+| `pr/health-load-aware` | [166](https://github.com/thushan/olla/issues/166), [216](https://github.com/thushan/olla/issues/216), [226](https://github.com/thushan/olla/issues/226) |
+| `pr/retry-on-status` | [193](https://github.com/thushan/olla/issues/193) |
+| `pr/gate-internal-api` | [214](https://github.com/thushan/olla/issues/214) |
+| `pr/anthropic-vision` | [115](https://github.com/thushan/olla/issues/115) |
+| `pr/audio-multipart` | |
+
+## Running the tests
+
+With Docker only. Use your own user id: one test fails as root. Run the two one after the other,
+since some tests time out on a busy machine.
+
+```bash
+mkdir -p .gocache
+docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -e GOPATH=/cache/go -e GOCACHE=/cache/build \
+  -e GOFLAGS=-buildvcs=false -v $PWD/.gocache:/cache -v $PWD:/app -w /app \
+  golang:1.27-bookworm go test -short ./...
+
+docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v $PWD:/app -w /app/web/dashboard \
+  oven/bun:1.3.5 sh -c "bun install --frozen-lockfile && bun run test && bun run check"
+```
+
+With Go and Bun installed, `make ready` and `make ci-web` also run the linters. `make ready`
+reformats files in place.
+
+## Licence
+
+Apache 2.0, like upstream. See [LICENSE](LICENSE).

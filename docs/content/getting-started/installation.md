@@ -8,6 +8,10 @@ keywords: olla installation, llm proxy install, docker proxy, go install, binary
 
 Get Olla running on your system with these installation options.
 
+!!! warning "These methods install upstream Olla"
+    The fork has no releases or container images. To get its changes, build it from source as
+    described in [Using This Fork](fork.md).
+
 ## Requirements
 
 - **Operating System**: Linux, macOS, or Windows

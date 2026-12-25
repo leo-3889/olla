@@ -93,7 +93,7 @@ requests get the default `404`, so the mount point is not discoverable when disa
 | `dashboard.enabled` | bool | `true` | Whether `/internal/ui/*` routes are registered |
 | `dashboard.access_policy.allowed_cidrs` | []string | `["127.0.0.0/8", "::1/128"]` | CIDR allowlist matched against the TCP source address. Must be non-empty when enabled |
 | `dashboard.access_policy.allowed_hosts` | []string | `["localhost"]` | Hostname allowlist matched against the `Host` header (port stripped, case-insensitive). May be empty: IP-literal Hosts are always accepted |
-| `dashboard.gate_internal_api` | bool | `false` | Reserved for a future release that extends `access_policy` to the rest of `/internal/*`. Inert today: setting it `true` logs a startup warning and changes nothing |
+| `dashboard.gate_internal_api` | bool | `false` | Applies `access_policy` to `/internal/status*`, `/internal/metrics`, `/internal/stats/*`, `/internal/process` and `/version` as well. `/internal/health` stays open. Allow your monitoring hosts first, or their requests get a `403` |
 
 Startup fails if `allowed_cidrs` is empty or a CIDR does not parse.
 
@@ -195,10 +195,10 @@ A failed check returns a body naming what failed and what Olla saw, with a match
 
 ### Scope and limits
 
-- **The gate covers `/internal/ui/` only.** The JSON endpoints the dashboard reads
-  (`/internal/status*`, `/internal/health`, `/internal/metrics`, `/version`) stay as
-  reachable as they already were; gating the UI does not gate the data it renders.
-  `gate_internal_api` is reserved to close that gap in a future release.
+- **By default the gate covers `/internal/ui/` only.** The JSON endpoints the dashboard
+  reads (`/internal/status*`, `/internal/metrics`, `/version`) stay reachable by anyone.
+  Set `gate_internal_api: true` to put them behind the same rules. `/internal/health`
+  is always open, for load balancers and container probes.
 - **Anyone inside `allowed_cidrs` with an accepted Host can read the dashboard.**
   Widening the CIDR is a deliberate trade of exposure for convenience.
 - **The container image ships that trade already made.** Its `allowed_cidrs` covers
