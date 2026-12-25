@@ -12,13 +12,13 @@ import (
 // An engine that swaps its resident model re-registers a list without the old one.
 // The unified view must drop the endpoint from the model that left, or an alias whose
 // first entry is that model keeps routing to a host that answers 404 for it
-// (2026-12-14: bigbox swapped ds41 -> qwen4exp and `big` kept rewriting to ds41).
+// (2026-12-14: gpubox swapped ds41 -> qwen4exp and `big` kept rewriting to ds41).
 func TestUnifiedRegistry_ModelSwapOnOneEndpoint(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	const bigbox = "http://bigbox:8000"
+	const gpubox = "http://gpubox:8000"
 	r := NewUnifiedMemoryModelRegistry(createTestLogger(), nil, nil, nil)
-	ep := raceEndpoint("bigbox", bigbox)
+	ep := raceEndpoint("gpubox", gpubox)
 	big := NewAliasResolver(map[string][]string{"big": {"ds41", "qwen4exp"}}, createTestLogger())
 
 	register := func(names ...string) {
@@ -39,7 +39,7 @@ func TestUnifiedRegistry_ModelSwapOnOneEndpoint(t *testing.T) {
 		t.Helper()
 		m, err := big.ResolveEndpoints(ctx, "big", r)
 		require.NoError(t, err)
-		return m[bigbox]
+		return m[gpubox]
 	}
 
 	register("ds41")
@@ -49,7 +49,7 @@ func TestUnifiedRegistry_ModelSwapOnOneEndpoint(t *testing.T) {
 	assert.Empty(t, served("ds41"), "ds41 left the endpoint and must not be offered")
 	_, err := r.GetUnifiedModel(ctx, "ds41")
 	assert.Error(t, err, "ds41 has no endpoint left and must not resolve")
-	assert.Equal(t, []string{bigbox}, served("qwen4exp"))
+	assert.Equal(t, []string{gpubox}, served("qwen4exp"))
 	assert.Equal(t, "qwen4exp", pick(), "big must fall through to the model actually served")
 
 	register("ds41", "qwen4exp")
@@ -85,9 +85,9 @@ func TestUnifiedRegistry_ModelLeavesOneOfTwoEndpoints(t *testing.T) {
 func TestUnifiedRegistry_SupersededListIsIgnored(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	const url = "http://bigbox:8000"
+	const url = "http://gpubox:8000"
 	r := NewUnifiedMemoryModelRegistry(createTestLogger(), nil, nil, nil)
-	ep := raceEndpoint("bigbox", url)
+	ep := raceEndpoint("gpubox", url)
 	oldList := []*domain.ModelInfo{raceModel("ds41", "sha-ds41")}
 	newList := []*domain.ModelInfo{raceModel("qwen4exp", "sha-qwen4exp")}
 
@@ -114,12 +114,12 @@ func TestUnifiedRegistry_SupersededListIsIgnored(t *testing.T) {
 func TestUnifiedRegistry_LateRemovalKeepsNewerList(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	const url = "http://bigbox:8000"
+	const url = "http://gpubox:8000"
 	models := []*domain.ModelInfo{raceModel("qwen4exp", "sha-qwen4exp")}
 
 	for range 20 { // which waiter gets the lock last is up to the scheduler
 		r := NewUnifiedMemoryModelRegistry(createTestLogger(), nil, nil, nil)
-		ep := raceEndpoint("bigbox", url)
+		ep := raceEndpoint("gpubox", url)
 		require.NoError(t, r.RegisterModelsWithEndpoint(ctx, ep, models)) // version 1
 		r.WaitForUnification()
 

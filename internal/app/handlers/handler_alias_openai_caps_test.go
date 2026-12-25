@@ -20,11 +20,11 @@ func TestAliasOpenAIData_AdvertisesImageInputFromLiveCarriers(t *testing.T) {
 	}, log)}
 	models := []*domain.UnifiedModel{
 		{ID: "ds41", Capabilities: []string{"text-generation", "vision"},
-			SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: "http://bigbox"}}},
+			SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: "http://gpubox"}}},
 		{ID: "scribe", Capabilities: []string{"text-generation"},
-			SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: "http://bigbox"}}},
+			SourceEndpoints: []domain.SourceEndpoint{{EndpointURL: "http://gpubox"}}},
 	}
-	index := buildLiveModelIndex(models, map[string]bool{"http://bigbox": true})
+	index := buildLiveModelIndex(models, map[string]bool{"http://gpubox": true})
 
 	got := map[string]bool{}
 	for _, d := range a.aliasOpenAIData(index) {
