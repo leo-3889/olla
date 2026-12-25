@@ -539,26 +539,6 @@ func recordGaugeRatio(a *ratioAggregate, at time.Time, percent *float64) {
 	a.avg, _ = windowStats(a.samples)
 }
 
-// QueueDepthFor reports the freshest sampled engine queue depth, consumed by
-// the health checker for load-aware Busy grading. Stale, absent, or >90s old
-// samples answer "not known" - the probe verdict stays ungraded rather than
-// steering on old data.
-func (s *endpointRuntimeMetricsSampler) QueueDepthFor(endpoint *domain.Endpoint) (float64, bool) {
-	if s == nil || endpoint == nil {
-		return 0, false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	st := s.states[endpoint.URLString]
-	if st == nil || !st.available || st.stale || st.QueueDepth == nil {
-		return 0, false
-	}
-	if !st.sampledAt.IsZero() && s.now().Sub(st.sampledAt) > 90*time.Second {
-		return 0, false
-	}
-	return *st.QueueDepth, true
-}
-
 // The three endpoints-table lifetime/reuse reads always report "not known":
 // the sampler's only token source is the engine's own RAW counters, which
 // RESET on every engine restart (observed: 1.7M on a box whose lifetime is
@@ -665,9 +645,6 @@ func copyFloat(v *float64) *float64 {
 	}
 	return new(*v)
 }
-
-//go:fix inline
-func floatPtr(v float64) *float64 { return new(v) }
 
 // canonicalRuntimeKind delegates to the single kind vocabulary in config, so
 // validation and sampling can never disagree about what a pinned kind means.
@@ -853,20 +830,4 @@ func writeEndpointRuntimePrometheusMetrics(b *strings.Builder, endpoints []*doma
 			}
 		}
 	}
-}
-
-// QueueDepthFor bridges health.LoadReader to the runtime-metrics provider for
-// app wiring. Both providers implement it: the sampler answers from live
-// scrape state, the influx provider from the queue_depth series it already
-// fetches (runtime_metrics_influx.go QueueDepthFor, 90s freshness). Busy
-// grading is LIVE under metrics_source: influx - armed at app Start() and
-// proven by the boot line "Load-aware Busy grading armed".
-func (a *Application) QueueDepthFor(endpoint *domain.Endpoint) (float64, bool) {
-	p, ok := a.runtimeMetrics.(interface {
-		QueueDepthFor(endpoint *domain.Endpoint) (float64, bool)
-	})
-	if !ok {
-		return 0, false
-	}
-	return p.QueueDepthFor(endpoint)
 }

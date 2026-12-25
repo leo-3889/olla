@@ -10,7 +10,7 @@
 > - `least-connections` _(default)_ - Routes to least busy endpoint
 > - `priority` - Routes to the highest priority tier, rotating evenly inside it
 > - `round-robin` - Cycles through endpoints evenly
-> - `least-load` - Routes new conversations to the endpoint with fewest admitted requests (opt-in; requires `load_probe.enabled`)
+> - `least-load` - Routes new conversations to the least busy endpoint, overflowing to lower priorities when full (opt-in; requires `load_probe.enabled`)
 > 
 > **Environment Variable**: `OLLA_PROXY_LOAD_BALANCER`
 
@@ -163,54 +163,67 @@ discovery:
 
 ### Least Load
 
-Assigns **new conversations** to the endpoint carrying the fewest admitted
-requests (processing + queued), inside the highest priority tier.
+Sends each **new conversation** to the highest priority that still has room, and
+there to the least busy endpoint.
 
 ```yaml
 proxy:
   load_balancer: "least-load"
+  busy_queue_depth: 8      # an endpoint is busy from this many requests
   load_probe:
     enabled: true          # without this, least-load behaves exactly like priority
-    timeout: 250ms
-    fan_out_budget: 400ms
+
+discovery:
+  static:
+    endpoints:
+      - url: "http://192.168.1.10:8000"
+        name: "preferred"
+        type: "vllm"
+        priority: 100
+        busy_queue_depth: 4   # its own limit
+      - url: "http://192.168.1.11:8000"
+        name: "overflow"
+        type: "vllm"
+        priority: 95
 ```
 
-How a selection runs:
+An endpoint is **busy** when it holds as many requests, running plus queued, as
+its `busy_queue_depth`. A new conversation is placed like this:
 
-1. **Sticky first.** With sticky sessions enabled, a pinned conversation is
-   answered before the balancer runs - existing sessions never move because
-   the fleet got busier. Least-load dispatches only sticky misses (new
-   conversations) and failover attempts.
-2. **Priority tiers unchanged.** Like `priority`, only the top tier is
-   eligible; a lower-priority endpoint serves when the top tier has no
-   routable member. "Least load" means emptiest *in the tier*.
-3. **One probe round per multi-endpoint selection**, fired at assignment
-   time - never on a timer, never from InfluxDB. The probe reads the engine
-   itself (health JSON field, else /metrics gauges) - there is no
-   connection-count reading. A node's reported load includes requests
-   the gateway did not proxy: engine load is engine load.
-4. An endpoint that did not answer ranks **behind every answered one**
-   (ordered by the gateway's own connection count), because absence is not
-   the measurement 0.
-5. Ties fall back to the smooth weighted round-robin of `priority`, so with
-   no load signal at all `least-load` is byte-identical to `priority`.
+1. The highest priority with an endpoint that is not busy serves.
+2. If several endpoints there are not busy, the least busy one wins.
+3. If every endpoint is busy, the least busy one overall wins. On a tie, the
+   higher priority wins.
 
-Costs and limits:
+Least busy means the smallest share of the limit in use: 3 of 4 is busier than 4
+of 8. Exact ties rotate.
 
-- The probe round adds at most `fan_out_budget` to the first request of a
-  new conversation; measured live-engine answers are 1-4 ms, and pinned
-  conversations pay nothing.
-- Parallel bursts are spread by per-selection reservations even before the
-  engine gauges move (8 concurrent requests on idle twins land 4/4).
-- `busy_queue_depth` (the health-probe Busy label, 5 s cadence, weight 0.3)
-  stays available: its reduced weight applies wherever the priority weighted
-  rotation runs, including least-load's tie pool and its probe-off path. The
-  assignment-time occupancy steering on top of it is the finer mechanism.
-  It is a fleet default (8 admitted requests; 0 = off) and each endpoint may
-  override it per host (`busy_queue_depth` in the endpoint block; unset
-  inherits, 0 disables for that host). The graded number is always the
-  engine's admitted count (processing + queued), never the waiting queue
-  alone.
+| `preferred` | `overflow` | New conversation goes to |
+|---|---|---|
+| 3 of 4 | 0 of 8 | `preferred` |
+| 4 of 4 | 0 of 8 | `overflow` |
+| 5 of 4 | 8 of 8 | `overflow` |
+| 4 of 4 | down | `preferred`, where it queues |
+
+With [sticky sessions](sticky-sessions.md), a known conversation returns to its
+endpoint before any of this, busy or not, because its prompt is cached there. One
+that overflowed stays where it went.
+
+#### How load is measured
+
+- The gateway counts its **own requests** as they start and end, so a burst is
+  spread at once and a free slot is used by the next conversation.
+- **Requests from elsewhere** are found every `load_probe.interval`: the engine
+  reports its total, and whatever the gateway did not send is added.
+- While an engine does not answer, its last figure stands for 2 minutes. An engine
+  that reports no figures is judged on the gateway's own requests.
+
+The same measurement gives the `busy` status on the dashboard and in
+`/internal/status/endpoints`. A health reply slower than 10 seconds also makes an
+endpoint busy.
+
+With `load_probe` enabled, the other strategies show the `busy` status too, but do
+not overflow: `priority` only gives a busy endpoint a smaller share.
 
 ## Strategy Comparison
 

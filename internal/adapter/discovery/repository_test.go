@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/thushan/olla/internal/config"
+	"github.com/thushan/olla/internal/core/domain"
 )
 
 // TestApplyEndpointDefaults_SetsZeroValues verifies that zero-value timing and priority
@@ -925,5 +926,47 @@ func TestLoadFromConfig_BusyQueueDepthPerHost(t *testing.T) {
 				t.Fatalf("busy_queue_depth did not reach the domain endpoint: %+v", eps[0].BusyQueueDepth)
 			}
 		})
+	}
+}
+
+// The Busy status of a full endpoint is resolved on read: it follows the load
+// at once, is never stored, and never touches an endpoint that is down.
+func TestRepository_ReportsOverloadedAsBusy(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo := NewStaticEndpointRepository()
+	if err := repo.LoadFromConfig(ctx, []config.EndpointConfig{{Name: "n", URL: "http://localhost:11434", Type: "ollama"}}); err != nil {
+		t.Fatal(err)
+	}
+	full := true
+	repo.SetOverloaded(func(*domain.Endpoint) bool { return full })
+	read := func() *domain.Endpoint {
+		t.Helper()
+		all, err := repo.GetAll(ctx)
+		if err != nil || len(all) != 1 {
+			t.Fatalf("GetAll: %v %v", all, err)
+		}
+		return all[0]
+	}
+
+	ep := read()
+	if ep.Status == domain.StatusBusy {
+		t.Fatal("an endpoint that was never checked must not turn Busy")
+	}
+	ep.Status = domain.StatusHealthy
+	if err := repo.UpdateEndpoint(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	if got := read().Status; got != domain.StatusBusy {
+		t.Fatalf("full endpoint reads %s, want busy", got)
+	}
+	routable, _ := repo.GetRoutable(ctx)
+	healthy, _ := repo.GetHealthy(ctx)
+	if len(routable) != 1 || routable[0].Status != domain.StatusBusy || len(healthy) != 0 {
+		t.Fatalf("routable %v healthy %v", routable, healthy)
+	}
+	full = false
+	if got := read().Status; got != domain.StatusHealthy {
+		t.Fatalf("endpoint with room again reads %s, want healthy", got)
 	}
 }

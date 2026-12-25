@@ -1,38 +1,40 @@
 package balancer
 
 import (
-	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
+	"github.com/thushan/olla/internal/core/ports"
 )
 
-// stubProber returns canned readings and counts the rounds it fired. The
-// round count matters: one Select = at most one probe round, and a
-// single-endpoint tier must fire none (no choice, no cost).
-type stubProber struct {
-	calls int
-	loads map[string]domain.Load
-
-	// rounds records the endpoint set of every round, so a test can assert
-	// WHAT was probed (the top tier only), not just how often.
-	rounds [][]string
+// stubTracker answers canned loads. Requests the test opens through the selector
+// are added when stats is set, as the real tracker does.
+type stubTracker struct {
+	loads  map[string]int
+	limits map[string]int
+	stats  ports.StatsCollector
 }
 
-func (p *stubProber) Probe(_ context.Context, endpoints []*domain.Endpoint) map[string]domain.Load {
-	p.calls++
-	urls := make([]string, 0, len(endpoints))
-	for _, ep := range endpoints {
-		urls = append(urls, ep.URLString)
+func (s *stubTracker) Load(ep *domain.Endpoint) int {
+	load := s.loads[ep.Name]
+	if s.stats != nil {
+		load += int(s.stats.GetConnectionCount(ep.URLString))
 	}
-	p.rounds = append(p.rounds, urls)
-	return p.loads
+	return load
 }
 
-func knownLoad(active int) domain.Load {
-	return domain.Load{Active: active, Source: domain.LoadSourceHealth, Confident: true, SampledAt: time.Now()}
+func (s *stubTracker) Limit(ep *domain.Endpoint) int { return s.limits[ep.Name] }
+
+func mustSelect(t *testing.T, s domain.EndpointSelector, eps ...*domain.Endpoint) *domain.Endpoint {
+	t.Helper()
+	got, err := s.Select(t.Context(), eps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestLeastLoadSelector_RegisteredInFactory(t *testing.T) {
@@ -64,7 +66,7 @@ func TestLeastLoadSelector_RegisteredInFactory(t *testing.T) {
 }
 
 // TestLeastLoadSelector_ZeroSignalMatchesPriority is the byte-identical gate:
-// with no prober wired, least-load must reproduce the exact smooth weighted
+// with no tracker wired, least-load must reproduce the exact smooth weighted
 // round-robin of the priority balancer.
 func TestLeastLoadSelector_ZeroSignalMatchesPriority(t *testing.T) {
 	ctx := t.Context()
@@ -92,354 +94,195 @@ func TestLeastLoadSelector_ZeroSignalMatchesPriority(t *testing.T) {
 	}
 }
 
-// TestLeastLoadSelector_PicksLeastLoaded is the headline requirement: the
-// emptiest node in the tier wins, regardless of rotation state.
-func TestLeastLoadSelector_PicksLeastLoaded(t *testing.T) {
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(4),
-		b.URLString: knownLoad(1),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	for i := range 3 {
-		got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b})
-		if err != nil {
-			t.Fatalf("select #%d: %v", i, err)
-		}
-		if got.URLString != b.URLString {
-			t.Fatalf("select #%d: node with 1 active must beat the node with 4, picked %s", i, got.URLString)
-		}
-		// b's reservation grows; 1+2 stays below 4 for these three rounds.
-	}
-	if prober.calls != 3 {
-		t.Fatalf("exactly one probe round per Select expected, got %d", prober.calls)
+// The three rules, one row per situation. Priorities: first 100, peer 100 when
+// present, second 95, third 90.
+func TestLeastLoadSelector_Rules(t *testing.T) {
+	const absent = -1
+	for _, tc := range []struct {
+		name                       string
+		first, peer, second, third int
+		want                       string
+	}{
+		{"highest priority while it has room", 2, absent, 0, 0, "first"},
+		{"one below the limit still has room", 3, absent, 0, 0, "first"},
+		{"full: next priority", 4, absent, 0, 0, "second"},
+		{"both full: the one after", 4, absent, 8, 1, "third"},
+		{"all full: smallest share, any priority", 5, absent, 8, 4, "second"},
+		{"all full at the same share: higher priority", 4, absent, 8, 3, "first"},
+		{"the only node queues", 9, absent, absent, absent, "first"},
+		{"peers: least busy", 3, 1, 0, 0, "peer"},
+		{"peers: a full one overflows to its peer first", 4, 3, 0, 0, "peer"},
+		{"peers all full: next priority", 4, 4, 0, 0, "second"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := &stubTracker{
+				loads:  map[string]int{"first": tc.first, "peer": tc.peer, "second": tc.second, "third": tc.third},
+				limits: map[string]int{"first": 4, "peer": 4, "second": 8, "third": 3},
+			}
+			var eps []*domain.Endpoint
+			for i, n := range []struct {
+				name string
+				prio int
+			}{{"third", 90}, {"second", 95}, {"peer", 100}, {"first", 100}} {
+				if tracker.loads[n.name] != absent {
+					eps = append(eps, createPriorityEndpoint(n.name, 11434+i, domain.StatusHealthy, n.prio))
+				}
+			}
+			if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), tracker), eps...); got.Name != tc.want {
+				t.Fatalf("picked %s, want %s", got.Name, tc.want)
+			}
+		})
 	}
 }
 
-// TestLeastLoadSelector_AntiClumpReservations is the burst gate: with a FROZEN
-// probe answer (the engine gauges cannot move inside one burst), 8 selections
-// must still spread because each selection reserves the node it handed out.
-func TestLeastLoadSelector_AntiClumpReservations(t *testing.T) {
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(0),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
+// Least busy is the share of the limit, not the raw count.
+func TestLeastLoadSelector_ComparesShareOfLimit(t *testing.T) {
+	small := createPriorityEndpoint("small", 11434, domain.StatusHealthy, 100)
+	big := createPriorityEndpoint("big", 11435, domain.StatusHealthy, 100)
+	tracker := &stubTracker{loads: map[string]int{"small": 3, "big": 4}, limits: map[string]int{"small": 4, "big": 8}}
+	if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), tracker), small, big); got.Name != "big" {
+		t.Fatalf("4 of 8 is less busy than 3 of 4, picked %s", got.Name)
+	}
 
+	// Limit 0 is never busy, and compares as if it had the default limit.
+	tracker.limits["big"], tracker.loads["big"] = 0, 5
+	if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), tracker), small, big); got.Name != "big" {
+		t.Fatalf("5 of the default 8 is less busy than 3 of 4, picked %s", got.Name)
+	}
+	tracker.loads["big"] = 500
+	if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), tracker), big); got.Name != "big" {
+		t.Fatalf("picked %s", got.Name)
+	}
+}
+
+// StatusBusy from a very slow health reply counts even with no load to show.
+func TestLeastLoadSelector_SlowEndpointOverflows(t *testing.T) {
+	slow := createPriorityEndpoint("slow", 11434, domain.StatusBusy, 100)
+	next := createPriorityEndpoint("next", 11435, domain.StatusHealthy, 95)
+	tracker := &stubTracker{limits: map[string]int{"slow": 4, "next": 4}}
+	if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), tracker), slow, next); got.Name != "next" {
+		t.Fatalf("picked %s, want next", got.Name)
+	}
+}
+
+func TestLeastLoadSelector_LowerPriorityServesWhenHigherIsDown(t *testing.T) {
+	down := createPriorityEndpoint("down", 11434, domain.StatusOffline, 100)
+	low := createPriorityEndpoint("low", 11435, domain.StatusHealthy, 90)
+	if got := mustSelect(t, NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{}), down, low); got.Name != "low" {
+		t.Fatalf("picked %s, want low", got.Name)
+	}
+}
+
+// Requests arriving together all select before any of them is open. They fill the
+// first endpoint exactly, and a slot that frees up is used by the next one.
+func TestLeastLoadSelector_BurstFillsThenOverflows(t *testing.T) {
+	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
+	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
+	stats := NewTestStatsCollector()
+	selector := NewLeastLoadSelector(stats, &stubTracker{stats: stats, limits: map[string]int{"first": 4, "second": 8}})
+
+	var chosen []*domain.Endpoint
 	counts := map[string]int{}
-	for range 8 {
-		got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b})
-		if err != nil {
-			t.Fatal(err)
-		}
-		counts[got.URLString]++
+	for range 10 {
+		got := mustSelect(t, selector, first, second)
+		chosen = append(chosen, got)
+		counts[got.Name]++
 	}
-	if counts[a.URLString] != 4 || counts[b.URLString] != 4 {
-		t.Fatalf("8 selects on identical load must alternate 4/4, got %v", counts)
+	if counts["first"] != 4 || counts["second"] != 6 {
+		t.Fatalf("10 at once: got %v, want 4 on first and 6 on second", counts)
 	}
-
-	// Reservations expire on their own; the attempt-paired decrements the proxy
-	// fires around EVERY attempt (sticky hits and solo-tier skips included)
-	// must not erode them, or the burst protection dies exactly during the
-	// fan-out it exists for.
-	for range 8 {
-		selector.DecrementConnections(a)
-		selector.DecrementConnections(b)
+	for _, ep := range chosen {
+		selector.IncrementConnections(ep)
 	}
-	selector.resMu.Lock()
-	liveA := selector.effectiveReservedLocked(a.URLString, time.Now())
-	liveB := selector.effectiveReservedLocked(b.URLString, time.Now())
-	selector.resMu.Unlock()
-	if liveA != 4 || liveB != 4 {
-		t.Fatalf("8 decrements (4 per node) must leave the 4/4 live reservations intact, got %s=%d %s=%d",
-			a.URLString, liveA, b.URLString, liveB)
+	if len(selector.pending) != 0 {
+		t.Fatalf("opened requests must no longer be pending, got %v", selector.pending)
+	}
+	if got := mustSelect(t, selector, first, second); got.Name != "second" {
+		t.Fatalf("first still holds 4: picked %s", got.Name)
+	}
+	selector.DecrementConnections(first)
+	if got := mustSelect(t, selector, first, second); got.Name != "first" {
+		t.Fatalf("first has a free slot: picked %s", got.Name)
 	}
 }
 
-// TestLeastLoadSelector_ReservationsExpireByThemselves pins the release
-// mechanism: nobody has to tell a reservation it is over. A reservation only
-// covers the window before the engine's own admitted gauge counts the request,
-// so it must vanish on its own - and the entry must be pruned, not left behind
-// as dead weight for a URL that never comes back.
-func TestLeastLoadSelector_ReservationsExpireByThemselves(t *testing.T) {
-	defer func(ttl time.Duration) { reservationTTL = ttl }(reservationTTL)
-	reservationTTL = 10 * time.Millisecond
+func TestLeastLoadSelector_ConcurrentBurstNeverExceedsLimit(t *testing.T) {
+	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
+	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
+	stats := NewTestStatsCollector()
+	selector := NewLeastLoadSelector(stats, &stubTracker{stats: stats, limits: map[string]int{"first": 12, "second": 100}})
 
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(0),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	// One selection books a reservation, which is enough to make the busy node
-	// the worse choice despite identical probe answers.
-	if got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b}); err != nil || got.URLString != a.URLString {
-		t.Fatalf("first select: %v %v", got, err)
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() {
+			got, err := selector.Select(t.Context(), []*domain.Endpoint{first, second})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			selector.IncrementConnections(got)
+		})
 	}
-	if got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b}); err != nil || got.URLString != b.URLString {
-		t.Fatalf("second select must avoid the reserved node: %v %v", got, err)
+	wg.Wait()
+	if n := stats.GetConnectionCount(first.URLString); n != 12 {
+		t.Fatalf("first holds %d of 12", n)
 	}
-	selector.resMu.Lock()
-	live := selector.effectiveReservedLocked(a.URLString, time.Now())
-	selector.resMu.Unlock()
-	if live != 1 {
-		t.Fatalf("live reservation after one select = %d, want 1", live)
-	}
-
-	time.Sleep(30 * time.Millisecond)
-
-	selector.resMu.Lock()
-	live = selector.effectiveReservedLocked(a.URLString, time.Now())
-	selector.resMu.Unlock()
-	if live != 0 {
-		t.Fatalf("reservations must expire on their own, still %d live", live)
-	}
-
-	// The previously busy node is a plain candidate again: with identical probe
-	// answers both nodes now tie at 0 and the SWRR pool holds the pair, so the
-	// next two selections spread. Had the reservation survived, node a would
-	// still score 1 and both picks would land on b.
-	picked := map[string]bool{}
-	for range 2 {
-		got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b})
-		if err != nil {
-			t.Fatal(err)
-		}
-		picked[got.URLString] = true
-	}
-	if !picked[a.URLString] || !picked[b.URLString] {
-		t.Fatalf("expired node must be eligible again, two selects picked %v", picked)
-	}
-
 }
 
-// TestLeastLoadSelector_ReservationsPrunedForRetiredEndpoints: a retired
-// endpoint is never a candidate again, so the sweep has to cover URLs outside
-// the current tier too. Once expired, its entry must not linger in the map.
-func TestLeastLoadSelector_ReservationsPrunedForRetiredEndpoints(t *testing.T) {
-	defer func(ttl time.Duration) { reservationTTL = ttl }(reservationTTL)
-	reservationTTL = 10 * time.Millisecond
+// An attempt that never opens must not hold its place for ever.
+func TestLeastLoadSelector_PendingLapses(t *testing.T) {
+	defer func(ttl time.Duration) { pendingTTL = ttl }(pendingTTL)
+	pendingTTL = 10 * time.Millisecond
 
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(0),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	if got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b}); err != nil || got.URLString != a.URLString {
-		t.Fatalf("test needs a reservation on a: %v %v", got, err)
+	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
+	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
+	selector := NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{limits: map[string]int{"first": 1, "second": 1}})
+	if got := mustSelect(t, selector, first, second); got.Name != "first" {
+		t.Fatalf("picked %s", got.Name)
+	}
+	if got := mustSelect(t, selector, first, second); got.Name != "second" {
+		t.Fatalf("the pending request fills first: picked %s", got.Name)
 	}
 	time.Sleep(30 * time.Millisecond)
-
-	if _, err := selector.Select(t.Context(), []*domain.Endpoint{b}); err != nil {
-		t.Fatal(err)
-	}
-	selector.resMu.Lock()
-	entries := len(selector.reserved)
-	selector.resMu.Unlock()
-	if entries != 0 {
-		t.Fatalf("expired reservation of the retired node must be pruned, map holds %d URLs", entries)
+	if got := mustSelect(t, selector, first, second); got.Name != "first" {
+		t.Fatalf("the lapsed request still holds its place: picked %s", got.Name)
 	}
 }
 
-// TestLeastLoadSelector_OtherModelsKeepReservations: Select only sees the
-// endpoints serving the requested model, so a request for a model on other
-// nodes says nothing about a and b. Dropping their live reservations there
-// would let the rest of a burst clump on one node.
-func TestLeastLoadSelector_OtherModelsKeepReservations(t *testing.T) {
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	other := createPriorityEndpoint("other", 11436, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(3),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	// a absorbs three requests before it ties with b; the next three then
-	// spread. Forgetting the reservations sends all six to a.
-	counts := map[string]int{}
-	for range 6 {
-		got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b})
-		if err != nil {
-			t.Fatal(err)
-		}
-		counts[got.URLString]++
-		if _, err := selector.Select(t.Context(), []*domain.Endpoint{other}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if counts[b.URLString] == 0 {
-		t.Fatalf("requests for another model erased the burst protection: %v", counts)
-	}
-}
-
-// TestLeastLoadSelector_StickyHitsDoNotErodeReservations is the audit
-// regression: the proxy pairs Increment/deferred DecrementConnections around
-// EVERY attempt, so steady-state traffic on pinned conversations fires
-// decrements that never had a matching reservation. Those must not eat the
-// live reservations of concurrent NEW conversations.
-func TestLeastLoadSelector_StickyHitsDoNotErodeReservations(t *testing.T) {
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(0),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-	w := NewStickySessionWrapper(selector, config.StickySessionConfig{
-		Enabled: true, IdleTTLSeconds: 60, MaxSessions: 100,
-	})
-	w.Start()
-	defer w.Stop()
-
-	ctx, _ := injectKey(t.Context(), "sess-erosion:qwen", "session_header")
-	chosen, err := w.Select(ctx, []*domain.Endpoint{a, b}) // miss: pins one node, books 1 reservation
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// The sticky-hit attempt's deferred decrement, five turns deep.
-	for range 5 {
-		w.IncrementConnections(chosen)
-		w.DecrementConnections(chosen)
-	}
-
-	selector.resMu.Lock()
-	live := selector.effectiveReservedLocked(chosen.URLString, time.Now())
-	selector.resMu.Unlock()
-	if live != 1 {
-		t.Fatalf("5 hit-decrements must leave the 1 live reservation intact, got %d", live)
-	}
-
-	// And that reservation still steers a new conversation to the other node.
-	got, err := selector.Select(t.Context(), []*domain.Endpoint{a, b})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.URLString == chosen.URLString {
-		t.Fatalf("the live reservation must still count (chosen %s)", got.URLString)
-	}
-}
-
-// TestLeastLoadSelector_StickyHitFiresNoProbeRound is the cost half of the same
-// truth: a pinned conversation never pays for a probe round, so steady-state
-// traffic costs zero probes however many turns it takes.
-func TestLeastLoadSelector_StickyHitFiresNoProbeRound(t *testing.T) {
-	a := createPriorityEndpoint("a", 11434, domain.StatusHealthy, 100)
-	b := createPriorityEndpoint("b", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		a.URLString: knownLoad(0),
-		b.URLString: knownLoad(0),
-	}}
-	w := NewStickySessionWrapper(NewLeastLoadSelector(NewTestStatsCollector(), prober),
+// Only new conversations overflow. One that started on a full endpoint returns
+// to its cache there, and one that overflowed stays where it went.
+func TestLeastLoadSelector_ConversationsStay(t *testing.T) {
+	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
+	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
+	tracker := &stubTracker{loads: map[string]int{}, limits: map[string]int{"first": 4, "second": 8}}
+	w := NewStickySessionWrapper(NewLeastLoadSelector(NewTestStatsCollector(), tracker),
 		config.StickySessionConfig{Enabled: true, IdleTTLSeconds: 60, MaxSessions: 100})
 	w.Start()
 	defer w.Stop()
-
-	ctx, _ := injectKey(t.Context(), "sess-cost:qwen", "session_header")
-	first, err := w.Select(ctx, []*domain.Endpoint{a, b}) // miss = the one round
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prober.calls != 1 {
-		t.Fatalf("pinning a conversation must cost exactly one probe round, got %d", prober.calls)
-	}
-	for range 5 {
-		got, err := w.Select(ctx, []*domain.Endpoint{a, b})
-		if err != nil || got.URLString != first.URLString {
-			t.Fatalf("sticky hit: %v %v", got, err)
-		}
-	}
-	if prober.calls != 1 {
-		t.Fatalf("5 sticky hits must fire zero probe rounds, total calls %d", prober.calls)
-	}
-}
-
-// TestLeastLoadSelector_UnknownRanksBehindKnown pins the degrade rule: an
-// endpoint that did not answer the probe is steered past, not believed idle -
-// absence is never zero. Among unknowns, gateway connection count orders them.
-func TestLeastLoadSelector_UnknownRanksBehindKnown(t *testing.T) {
-	answered := createPriorityEndpoint("answered", 11434, domain.StatusHealthy, 100)
-	quiet := createPriorityEndpoint("quiet", 11435, domain.StatusHealthy, 100)
-	prober := &stubProber{loads: map[string]domain.Load{
-		answered.URLString: knownLoad(3), // busier than whatever quiet secretly is
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	got, err := selector.Select(t.Context(), []*domain.Endpoint{quiet, answered})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.URLString != answered.URLString {
-		t.Fatalf("answered node with 3 active must beat the unanswered node (absence != idle), picked %s", got.URLString)
-	}
-}
-
-// TestLeastLoadSelector_SingleEndpointTierSkipsProbe: no choice, no round.
-func TestLeastLoadSelector_SingleEndpointTierSkipsProbe(t *testing.T) {
-	prober := &stubProber{loads: map[string]domain.Load{}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	top := createPriorityEndpoint("top", 11434, domain.StatusHealthy, 100)
-	low := createPriorityEndpoint("low", 11435, domain.StatusHealthy, 90)
-
-	got, err := selector.Select(t.Context(), []*domain.Endpoint{top, low})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.URLString != top.URLString || prober.calls != 0 {
-		t.Fatalf("solo top-tier node must win with zero probes: picked %s calls=%d", got.URLString, prober.calls)
-	}
-}
-
-// TestLeastLoadSelector_PriorityTierIsPreserved: least-load means emptiest IN
-// the tier. An empty prio-90 node must not beat a busy prio-100 node.
-func TestLeastLoadSelector_PriorityTierIsPreserved(t *testing.T) {
-	high := createPriorityEndpoint("busy-high", 11434, domain.StatusHealthy, 100)
-	low := createPriorityEndpoint("empty-low", 11435, domain.StatusHealthy, 90)
-	prober := &stubProber{loads: map[string]domain.Load{
-		high.URLString: knownLoad(9),
-		low.URLString:  knownLoad(0),
-	}}
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), prober)
-
-	for range 4 {
-		got, err := selector.Select(t.Context(), []*domain.Endpoint{high, low})
+	turn := func(key, want string) {
+		t.Helper()
+		ctx, _ := injectKey(t.Context(), key, "session_header")
+		got, err := w.Select(ctx, []*domain.Endpoint{first, second})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Priority != 100 {
-			t.Fatalf("prio-90 (empty) must not beat prio-100 (busy): picked %s prio %d", got.URLString, got.Priority)
+		if got.Name != want {
+			t.Fatalf("%s went to %s, want %s", key, got.Name, want)
 		}
 	}
 
-	// The probe round is scoped to the tier: the prio-90 node is never in it
-	// (probing failover-only nodes would let their answer influence the round).
-	for _, round := range prober.rounds {
-		if len(round) != 1 || round[0] != high.URLString {
-			t.Fatalf("probe round must cover the top tier only, got %v", round)
-		}
-	}
-
-	// With the top tier unroutable, the lower tier is reachable again.
-	high.Status = domain.StatusUnhealthy
-	got, err := selector.Select(t.Context(), []*domain.Endpoint{high, low})
-	if err != nil || got.URLString != low.URLString {
-		t.Fatalf("lower tier must serve when the top tier is down: %v %v", got, err)
-	}
+	turn("old", "first")
+	tracker.loads["first"] = 4
+	first.Status = domain.StatusBusy
+	turn("old", "first")
+	turn("new", "second")
+	tracker.loads["first"] = 0
+	first.Status = domain.StatusHealthy
+	turn("new", "second")
 }
 
 func TestLeastLoadSelector_ErrorsMatchPriority(t *testing.T) {
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), &stubProber{})
+	selector := NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{})
 	if _, err := selector.Select(t.Context(), nil); err == nil {
 		t.Fatal("empty candidate list must error")
 	}
@@ -463,7 +306,7 @@ func TestLeastLoadSelector_ErrorTextsByteMatchPriority(t *testing.T) {
 	}
 	for _, tc := range cases {
 		_, wantErr := NewPrioritySelector(NewTestStatsCollector()).Select(t.Context(), tc.endpoints)
-		_, gotErr := NewLeastLoadSelector(NewTestStatsCollector(), &stubProber{}).Select(t.Context(), tc.endpoints)
+		_, gotErr := NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{}).Select(t.Context(), tc.endpoints)
 		if wantErr == nil || gotErr == nil {
 			t.Fatalf("%s: expected errors from both selectors", tc.name)
 		}

@@ -406,6 +406,26 @@ func TestCollector_FailedRequestsNoLatency(t *testing.T) {
 	}
 }
 
+// A request can outlast EndpointTTL. Its endpoint keeps its connection count,
+// and is dropped once the request is over.
+func TestCollector_CleanupKeepsOpenConnections(t *testing.T) {
+	collector := NewCollector(createTestLogger())
+	endpoint := createTestEndpoint("http://localhost:8080", "local")
+	uri := endpoint.URL.String()
+	later := time.Now().Add(EndpointTTL + time.Minute).UnixNano()
+
+	collector.RecordConnection(endpoint, 1)
+	collector.cleanup(later)
+	if got := collector.GetConnectionCount(uri); got != 1 {
+		t.Fatalf("open connections after cleanup = %d, want 1", got)
+	}
+	collector.RecordConnection(endpoint, -1)
+	collector.cleanup(later)
+	if _, ok := collector.GetEndpointStats()[uri]; ok {
+		t.Fatal("an idle endpoint past its TTL must be dropped")
+	}
+}
+
 // TestCollector_ConnectionOnlyLastUsed pins lastUsed semantics for
 // connection-only updates: a first RecordConnection creates the endpoint with
 // a non-zero lastUsed (a zero value would let TTL cleanup evict an endpoint

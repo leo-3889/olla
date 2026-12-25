@@ -212,6 +212,18 @@ func TestMetricsHandler_MatchesStatusCounts(t *testing.T) {
 	assert.Contains(t, body, `olla_endpoint_requests_total{endpoint="ep-a"} 10`)
 }
 
+// A busy endpoint is loaded, not down.
+func TestMetricsHandler_BusyEndpointIsUp(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	writeEndpointPrometheusMetrics(&b, []*domain.Endpoint{
+		{Name: "full", URLString: "http://full", Status: domain.StatusBusy},
+		{Name: "gone", URLString: "http://gone", Status: domain.StatusOffline},
+	}, nil, nil, nil)
+	assert.Contains(t, b.String(), `olla_endpoint_up{endpoint="full",status="busy"} 1`)
+	assert.Contains(t, b.String(), `olla_endpoint_up{endpoint="gone",status="offline"} 0`)
+}
+
 func TestEscapePrometheusLabel(t *testing.T) {
 	t.Parallel()
 

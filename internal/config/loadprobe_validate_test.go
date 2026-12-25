@@ -16,7 +16,7 @@ func TestLoadProbeConfig_DisabledIsInert(t *testing.T) {
 		t.Fatalf("disabled load_probe must validate, got: %v", err)
 	}
 
-	nonsense := LoadProbeConfig{Enabled: false, Timeout: 0, FanOutBudget: 1, HealthPath: "health", ActiveField: ""}
+	nonsense := LoadProbeConfig{Enabled: false, Timeout: 0, Interval: 1, HealthPath: "health", ActiveField: ""}
 	if err := nonsense.Validate(); err != nil {
 		t.Fatalf("disabled load_probe must validate garbage, got: %v", err)
 	}
@@ -28,10 +28,11 @@ func TestLoadProbeConfig_EnabledRejectsUnusableShapes(t *testing.T) {
 		cfg  LoadProbeConfig
 		want string
 	}{
-		{"zero timeout cancels every probe", LoadProbeConfig{Enabled: true, ActiveField: "in_flight"}, "timeout"},
-		{"budget below timeout", LoadProbeConfig{Enabled: true, Timeout: 250 * time.Millisecond, FanOutBudget: 10 * time.Millisecond, ActiveField: "in_flight"}, "fan_out_budget"},
-		{"path without leading slash", LoadProbeConfig{Enabled: true, Timeout: time.Second, FanOutBudget: time.Second, HealthPath: "health", ActiveField: "in_flight"}, "health_path"},
-		{"empty active field", LoadProbeConfig{Enabled: true, Timeout: time.Second, FanOutBudget: time.Second, HealthPath: "/health"}, "active_field"},
+		{"zero timeout cancels every probe", LoadProbeConfig{Enabled: true, Interval: time.Second, ActiveField: "in_flight"}, "timeout"},
+		{"no interval", LoadProbeConfig{Enabled: true, Timeout: time.Second, ActiveField: "in_flight"}, "interval"},
+		{"timeout beyond interval", LoadProbeConfig{Enabled: true, Timeout: 3 * time.Second, Interval: 2 * time.Second, ActiveField: "in_flight"}, "must not exceed"},
+		{"path without leading slash", LoadProbeConfig{Enabled: true, Timeout: time.Second, Interval: time.Second, HealthPath: "health", ActiveField: "in_flight"}, "health_path"},
+		{"empty active field", LoadProbeConfig{Enabled: true, Timeout: time.Second, Interval: time.Second, HealthPath: "/health"}, "active_field"},
 	}
 
 	for _, tc := range cases {
@@ -65,9 +66,6 @@ func TestLoadProbeConfig_DefaultsValidate(t *testing.T) {
 	enabled.Enabled = true
 	if err := enabled.Validate(); err != nil {
 		t.Fatalf("default load_probe values must be usable when switched on, got: %v", err)
-	}
-	if lp.Timeout <= 0 || lp.FanOutBudget < lp.Timeout {
-		t.Fatalf("default budgets unusable: timeout=%s fan_out=%s", lp.Timeout, lp.FanOutBudget)
 	}
 	if lp.HealthPath != "/health" || lp.ActiveField != "in_flight" {
 		t.Fatalf("defaults must name the live radiance shape (/health in_flight), got %q %q", lp.HealthPath, lp.ActiveField)

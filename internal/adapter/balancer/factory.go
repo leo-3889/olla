@@ -13,8 +13,7 @@ const DefaultBalancerRoundRobin = "round-robin"
 const DefaultBalancerLeastConnections = "least-connections"
 
 // DefaultBalancerLeastLoad dispatches NEW conversations (sticky misses) to the
-// endpoint with the fewest admitted requests inside the top priority tier. It
-// is opt-in: "priority" remains the default so enabling it is a config choice,
+// least busy endpoint of the highest priority that is not full. It is opt-in: "priority" remains the default so enabling it is a config choice,
 // not an upgrade side effect.
 const DefaultBalancerLeastLoad = "least-load"
 
@@ -22,11 +21,11 @@ type Factory struct {
 	creators       map[string]func(ports.StatsCollector) domain.EndpointSelector
 	statsCollector ports.StatsCollector
 
-	// loadProber is the occupancy source handed to selectors that need one
+	// loadTracker is the load source handed to selectors that need one
 	// ("least-load"). nil = no signal, and a selector built with no signal
 	// behaves exactly like "priority".
-	loadProber domain.LoadProber
-	mu         sync.RWMutex
+	loadTracker domain.LoadTracker
+	mu          sync.RWMutex
 }
 
 func NewFactory(statsCollector ports.StatsCollector) *Factory {
@@ -45,25 +44,25 @@ func NewFactory(statsCollector ports.StatsCollector) *Factory {
 		return NewLeastConnectionsSelector(collector)
 	})
 
-	// The closure reads loadProber at Create time, so SetLoadProber must run
-	// BEFORE Create for the selector to be built with a prober - that ordering
+	// The closure reads loadTracker at Create time, so SetLoadTracker must run
+	// BEFORE Create for the selector to be built with a tracker - that ordering
 	// is enforced at the single call site (app/services/proxy.go).
 	factory.Register(DefaultBalancerLeastLoad, func(collector ports.StatsCollector) domain.EndpointSelector {
 		factory.mu.RLock()
-		prober := factory.loadProber
+		tracker := factory.loadTracker
 		factory.mu.RUnlock()
-		return NewLeastLoadSelector(collector, prober)
+		return NewLeastLoadSelector(collector, tracker)
 	})
 
 	return factory
 }
 
-// SetLoadProber supplies the occupancy source consumed by the "least-load"
+// SetLoadTracker supplies the load source consumed by the "least-load"
 // selector. Safe to call before or after Create; nil means "no signal", and a
 // selector built with no signal behaves exactly like "priority".
-func (f *Factory) SetLoadProber(prober domain.LoadProber) {
+func (f *Factory) SetLoadTracker(tracker domain.LoadTracker) {
 	f.mu.Lock()
-	f.loadProber = prober
+	f.loadTracker = tracker
 	f.mu.Unlock()
 }
 

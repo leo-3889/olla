@@ -59,14 +59,14 @@ func (a *Application) ollamaRunningModelsHandler(w http.ResponseWriter, r *http.
 	ctx, cancel := context.WithTimeout(r.Context(), ollamaPSTimeout)
 	defer cancel()
 
-	healthy, err := a.repository.GetHealthy(ctx)
+	routable, err := a.repository.GetRoutable(ctx)
 	if err != nil {
 		http.Error(w, "failed to list endpoints", http.StatusInternalServerError)
 		return
 	}
 
 	var targets []*domain.Endpoint
-	for _, ep := range healthy {
+	for _, ep := range routable {
 		if NormaliseProviderType(ep.Type) == constants.ProviderTypeOllama {
 			targets = append(targets, ep)
 		}

@@ -122,18 +122,13 @@ func DefaultConfig() *Config {
 				KeyScanBytes:    16 << 20,
 			},
 
-			// Off by default: no probe round is ever issued, so a default run is
-			// byte-identical to a build without least-load dispatch. The budgets
-			// below are sized against the live-fleet measurement of 2026-11-03
-			// (radiance /health answers in ~1.0 ms with 63 B, ~1.1-2.2 ms while 4
-			// generations were mid-flight), so Timeout is ~250x the observed cost
-			// and only pays out on a wedged engine.
+			// Off by default: nothing is measured and nothing is polled.
 			LoadProbe: LoadProbeConfig{
-				Enabled:      false,
-				Timeout:      250 * time.Millisecond,
-				FanOutBudget: 400 * time.Millisecond,
-				HealthPath:   "/health",
-				ActiveField:  "in_flight",
+				Enabled:     false,
+				Interval:    5 * time.Second,
+				Timeout:     2 * time.Second,
+				HealthPath:  "/health",
+				ActiveField: "in_flight",
 			},
 		},
 		Discovery: DiscoveryConfig{
@@ -277,7 +272,7 @@ func (c *Config) Validate() error {
 	}
 
 	if c.Proxy.BusyQueueDepth < 0 {
-		return errors.New("proxy.busy_queue_depth must be >= 0 (0 disables load-aware Busy steering)")
+		return errors.New("proxy.busy_queue_depth must be >= 0 (0 = never Busy because of load)")
 	}
 
 	if err := c.Proxy.StickySessions.Validate(); err != nil {
@@ -489,8 +484,8 @@ func applyEnvOverrides(config *Config) {
 	if val := os.Getenv("OLLA_PROXY_LOAD_BALANCER"); val != "" {
 		config.Proxy.LoadBalancer = val
 	}
-	// Least-load family (fork): balancer choice above, plus the assignment-time
-	// probe and the Busy-label threshold. Same explicit-mapping house style as
+	// Least-load family (fork): balancer choice above, plus how load is
+	// measured and the Busy limit. Same explicit-mapping house style as
 	// every other knob: parseable values are validated by the same Validate()
 	// as YAML, while unparseable duration/int values are silently ignored,
 	// exactly like every existing OLLA_* duration/int knob.
@@ -509,9 +504,9 @@ func applyEnvOverrides(config *Config) {
 			config.Proxy.LoadProbe.Timeout = duration
 		}
 	}
-	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_FAN_OUT_BUDGET"); val != "" {
+	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_INTERVAL"); val != "" {
 		if duration, err := time.ParseDuration(val); err == nil {
-			config.Proxy.LoadProbe.FanOutBudget = duration
+			config.Proxy.LoadProbe.Interval = duration
 		}
 	}
 	if val := os.Getenv("OLLA_PROXY_LOAD_PROBE_HEALTH_PATH"); val != "" {

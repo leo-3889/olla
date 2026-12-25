@@ -59,7 +59,7 @@ Endpoints can be in one of these states:
 | State | Description | Routable | Behaviour |
 |-------|-------------|----------|-----------|
 | **Healthy** | Passing health checks | ✅ Yes | Normal routing |
-| **Busy** | Responding slowly (above latency threshold) | ✅ Yes | Reduced traffic weight |
+| **Busy** | At its [request limit](load-balancing.md#least-load), or responding slowly | ✅ Yes | New conversations go elsewhere with `least-load`; reduced share with `priority` |
 | **Warming** | Coming back online | ✅ Yes | Limited test traffic |
 | **Offline** | Network/connection errors | ❌ No | Awaiting recovery |
 | **Unhealthy** | Failing health checks | ❌ No | No traffic routed |

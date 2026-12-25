@@ -54,12 +54,12 @@ proxy:
   engine: "olla"
   load_balancer: "least-load"      # new conversations go to the least busy backend
   load_probe:
-    enabled: true                  # needed: without it, least-load acts like priority
+    enabled: true                  # measures load; without it, least-load acts like priority
   sticky_sessions:
     enabled: true                  # later turns stay on the backend that has them cached
     idle_ttl_seconds: 3600
   retry_on_status: [503]           # try another backend when one refuses
-  busy_queue_depth: 4              # mark a backend busy from 4 queued requests
+  busy_queue_depth: 4              # a backend with 4 requests is busy: new chats go elsewhere
   response_header_timeout: 15m     # see "Long prompts" below
   read_timeout: 15m
 
@@ -122,8 +122,9 @@ Point OpenAI clients at `http://<host>:40114/olla/openai/v1` and Anthropic clien
    the listed models loaded, the first in the list wins.
 2. **Sticky session.** A known conversation goes to the backend that has it cached.
 3. **Priority.** For a new conversation, only the highest `priority` that is available competes.
-   Lower ones are used when it is down.
-4. **Load.** Among those, the backend holding the fewest requests wins.
+   Lower ones are used when every backend there is down or
+   [busy](../concepts/load-balancing.md#least-load), meaning it holds `busy_queue_depth` requests.
+4. **Load.** Among those, the least busy backend wins.
 
 If a conversation's backend goes away, another takes over and keeps it. Should the first return
 within 2 minutes, the conversation goes back to it.
@@ -166,13 +167,11 @@ have their own limits too.
 
 **Load needs a source.** `least-load` reads `in_flight` from the engine's `/health`, or else the
 Radiance, vLLM, llama.cpp or Halogen gauges in `/metrics`. llama.cpp only serves `/metrics` when
-started with `--metrics`. A backend that reports neither ranks behind those that do.
+started with `--metrics`. For a backend that reports neither, only the requests sent through Olla
+count.
 
-**Busy marking depends on the metrics source.** A busy backend stays in use but gets fewer new
-conversations when the load is otherwise equal. When Olla reads the engines itself (the default), it
-counts Radiance's request queue and vLLM's waiting requests; llama.cpp and Halogen are never marked
-busy. With [InfluxDB](../configuration/reference.md#dashboard-metric-source) as the source it counts
-running and waiting requests, for those two as well. `least-load` does not depend on this.
+**Set the limit per backend.** `busy_queue_depth` works best at the number of requests the engine
+runs at once. Higher lets some conversations queue there before the next backend is used.
 
 **Metrics need a known engine.** With `type: "openai-compatible"`, set `runtime_metrics.kind` to
 `vllm`, `llamacpp` or `radiance`, or the endpoint is not sampled.

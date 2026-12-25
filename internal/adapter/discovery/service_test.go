@@ -112,7 +112,7 @@ func TestDiscoverAll(t *testing.T) {
 			}
 			endpointRepo := &mockEndpointRepository{
 				healthyEndpoints: tt.healthyEndpoints,
-				getHealthyError:  tt.repositoryError,
+				getRoutableError: tt.repositoryError,
 			}
 			modelRegistry := &mockModelRegistry{}
 			config := DiscoveryConfig{
@@ -445,7 +445,7 @@ func (m *mockDiscoveryClient) GetMetrics() DiscoveryMetrics {
 
 type mockEndpointRepository struct {
 	healthyEndpoints []*domain.Endpoint
-	getHealthyError  error
+	getRoutableError error
 }
 
 func (m *mockEndpointRepository) GetAll(ctx context.Context) ([]*domain.Endpoint, error) {
@@ -453,11 +453,11 @@ func (m *mockEndpointRepository) GetAll(ctx context.Context) ([]*domain.Endpoint
 }
 
 func (m *mockEndpointRepository) GetRoutable(ctx context.Context) ([]*domain.Endpoint, error) {
-	return m.healthyEndpoints, nil
+	return m.healthyEndpoints, m.getRoutableError
 }
 
 func (m *mockEndpointRepository) GetHealthy(ctx context.Context) ([]*domain.Endpoint, error) {
-	return m.healthyEndpoints, m.getHealthyError
+	return m.healthyEndpoints, nil
 }
 
 func (m *mockEndpointRepository) UpdateEndpoint(ctx context.Context, endpoint *domain.Endpoint) error {

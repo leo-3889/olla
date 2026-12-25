@@ -450,6 +450,13 @@ func (c *Collector) tryCleanup(now int64) {
 	c.lastCleanup.Store(now)
 }
 
+// idleSince reports whether the endpoint was last used before cutoff and has no
+// request open. Dropping the entry of a request that runs for longer than the TTL
+// would lose its connection count, which routing relies on.
+func (d *endpointData) idleSince(cutoff int64) bool {
+	return d.lastUsed.Load() < cutoff && d.activeConnections.Load() == 0
+}
+
 func (c *Collector) cleanup(now int64) {
 	cutoff := now - int64(EndpointTTL)
 	var toRemove []string
@@ -457,7 +464,7 @@ func (c *Collector) cleanup(now int64) {
 
 	c.endpoints.Range(func(url string, data *endpointData) bool {
 		count++
-		if data.lastUsed.Load() < cutoff {
+		if data.idleSince(cutoff) {
 			toRemove = append(toRemove, url)
 		}
 		return true
@@ -474,17 +481,19 @@ func (c *Collector) cleanup(now int64) {
 		}
 		var ages []endpointAge
 		c.endpoints.Range(func(url string, data *endpointData) bool {
-			ages = append(ages, endpointAge{url, data.lastUsed.Load()})
+			if data.activeConnections.Load() == 0 {
+				ages = append(ages, endpointAge{url, data.lastUsed.Load()})
+			}
 			return true
 		})
 		slices.SortFunc(ages, func(a, b endpointAge) int {
 			return cmp.Compare(a.time, b.time)
 		})
-		remove := len(ages) - MaxTrackedEndpoints
+		remove := count - len(toRemove) - MaxTrackedEndpoints
 		for i := 0; i < remove && i < len(ages); i++ {
 			c.endpoints.Delete(ages[i].url)
 		}
-		c.logger.Debug("Cleaned up old endpoint stats", "removed", remove, "remaining", len(ages)-remove)
+		c.logger.Debug("Cleaned up old endpoint stats", "removed", remove, "remaining", count-len(toRemove)-remove)
 	}
 }
 

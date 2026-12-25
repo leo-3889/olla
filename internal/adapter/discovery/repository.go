@@ -27,7 +27,9 @@ const (
 )
 
 type StaticEndpointRepository struct {
-	endpoints      map[string]*domain.Endpoint
+	endpoints map[string]*domain.Endpoint
+	// overloaded tells whether an endpoint is at its load limit. Nil = unknown.
+	overloaded     func(*domain.Endpoint) bool
 	profileFactory *profile.Factory
 	logger         logger.StyledLogger
 	mu             sync.RWMutex
@@ -37,6 +39,24 @@ type StaticEndpointRepository struct {
 // logger keeps the repository silent, as in tests and tools that load endpoints directly.
 func (r *StaticEndpointRepository) SetLogger(l logger.StyledLogger) {
 	r.logger = l
+}
+
+// SetOverloaded makes the repository report a healthy endpoint as Busy while fn
+// says it is at its load limit. The status is resolved on every read and never
+// stored, so it cannot go stale or overwrite a health check's verdict.
+func (r *StaticEndpointRepository) SetOverloaded(fn func(*domain.Endpoint) bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.overloaded = fn
+}
+
+// snapshot copies an endpoint and resolves its current status. Callers hold mu.
+func (r *StaticEndpointRepository) snapshot(endpoint *domain.Endpoint) *domain.Endpoint {
+	snapshot := *endpoint
+	if snapshot.Status == domain.StatusHealthy && r.overloaded != nil && r.overloaded(endpoint) {
+		snapshot.Status = domain.StatusBusy
+	}
+	return &snapshot
 }
 
 func NewStaticEndpointRepository() *StaticEndpointRepository {
@@ -68,8 +88,7 @@ func (r *StaticEndpointRepository) GetAll(ctx context.Context) ([]*domain.Endpoi
 
 	endpoints := make([]*domain.Endpoint, 0, len(r.endpoints))
 	for _, endpoint := range r.endpoints {
-		endpointCopy := *endpoint
-		endpoints = append(endpoints, &endpointCopy)
+		endpoints = append(endpoints, r.snapshot(endpoint))
 	}
 	return endpoints, nil
 }
@@ -81,9 +100,8 @@ func (r *StaticEndpointRepository) GetHealthy(ctx context.Context) ([]*domain.En
 	// Pre-allocate with capacity of all endpoints (worst case)
 	healthy := make([]*domain.Endpoint, 0, len(r.endpoints))
 	for _, endpoint := range r.endpoints {
-		if endpoint.Status == domain.StatusHealthy {
-			healthyCopy := *endpoint
-			healthy = append(healthy, &healthyCopy)
+		if ep := r.snapshot(endpoint); ep.Status == domain.StatusHealthy {
+			healthy = append(healthy, ep)
 		}
 	}
 
@@ -98,8 +116,7 @@ func (r *StaticEndpointRepository) GetRoutable(ctx context.Context) ([]*domain.E
 	routable := make([]*domain.Endpoint, 0, len(r.endpoints))
 	for _, endpoint := range r.endpoints {
 		if endpoint.Status.IsRoutable() {
-			routableCopy := *endpoint
-			routable = append(routable, &routableCopy)
+			routable = append(routable, r.snapshot(endpoint))
 		}
 	}
 

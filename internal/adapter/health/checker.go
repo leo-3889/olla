@@ -44,10 +44,6 @@ type HTTPHealthChecker struct {
 	recoveryCallback  RecoveryCallback
 	unhealthyCallback UnhealthyCallback
 
-	// Load-aware Busy grading (proxy.busy_queue_depth). Zero threshold (the
-	// default) keeps the probe verdict ungraded: only the operator's opt-in
-	// steers on engine queue depth.
-	loadReader   LoadReader
 	healthClient *HealthClient
 
 	ticker *time.Ticker
@@ -57,53 +53,7 @@ type HTTPHealthChecker struct {
 	slots    chan struct{}
 	inFlight sync.Map
 
-	busyQueueDepth float64
-	isRunning      atomic.Bool
-}
-
-// LoadReader reports the freshest engine queue depth for an endpoint
-// (load-aware Busy grading). Implemented by the runtime-metrics sampler;
-// "not known" is an honest answer, not a zero.
-type LoadReader interface {
-	QueueDepthFor(endpoint *domain.Endpoint) (float64, bool)
-}
-
-// SetLoadAwareness arms Busy grading: a probe-healthy endpoint whose engine
-// queue depth is >= threshold is graded Busy (routable at reduced SWRR
-// weight) instead of Healthy, so new conversations steer away from a
-// saturating node BEFORE it starts refusing connections. threshold <= 0
-// disables grading.
-func (c *HTTPHealthChecker) SetLoadAwareness(threshold float64, reader LoadReader) {
-	c.loadReader = reader
-	c.busyQueueDepth = threshold
-}
-
-// LoadAwarenessArmed reports whether Busy grading is active (threshold > 0
-// and a reader wired). Exposed for startup logging and lifecycle tests.
-func (c *HTTPHealthChecker) LoadAwarenessArmed() bool {
-	return c.busyQueueDepth > 0 && c.loadReader != nil
-}
-
-// gradeProbeStatus maps a transport-successful probe to a serving status,
-// grading Healthy -> Busy when the engine reports a queue at or above the
-// threshold. Kept as a pure function: the graded Busy is NOT a probe failure
-// (the engine answered; the old scheduler counting Busy as failure and
-// breaker-striking a loaded-but-alive node must not be reintroduced), so
-// isSuccess is computed from the raw probe result, never from the grade.
-func gradeProbeStatus(status domain.EndpointStatus, threshold float64, reader LoadReader, endpoint *domain.Endpoint) domain.EndpointStatus {
-	// Per-host override wins over the fleet default: endpoint config
-	// busy_queue_depth (nil = inherit). 0 on the host = never Busy there
-	// even while the fleet default is armed.
-	if endpoint != nil && endpoint.BusyQueueDepth != nil {
-		threshold = float64(*endpoint.BusyQueueDepth)
-	}
-	if threshold <= 0 || reader == nil || status != domain.StatusHealthy {
-		return status
-	}
-	if q, ok := reader.QueueDepthFor(endpoint); ok && q >= threshold {
-		return domain.StatusBusy
-	}
-	return status
+	isRunning atomic.Bool
 }
 
 // deadlineClient adapts http.Client's per-client hard Timeout to each
@@ -366,8 +316,10 @@ func (c *HTTPHealthChecker) checkEndpoint(ctx context.Context, endpoint *domain.
 	result, err := c.healthClient.Check(ctx, endpoint)
 
 	oldStatus := endpoint.Status
-	newStatus := gradeProbeStatus(result.Status, c.busyQueueDepth, c.loadReader, endpoint)
-	statusChanged := oldStatus != newStatus
+	newStatus := result.Status
+	// The repository reports a healthy endpoint as Busy while it is at its load
+	// limit, so Busy to Healthy is no news from this check.
+	statusChanged := oldStatus != newStatus && (oldStatus != domain.StatusBusy || newStatus != domain.StatusHealthy)
 
 	endpointCopy := *endpoint
 	endpointCopy.Status = newStatus

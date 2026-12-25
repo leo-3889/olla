@@ -70,21 +70,18 @@ func TestPerformHealthChecks_HungEndpointIsNotCheckedTwice(t *testing.T) {
 func TestRecoveryCallback_BusyCountsAsUp(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name  string
-		from  domain.EndpointStatus
-		queue float64
-		want  bool
+		name string
+		from domain.EndpointStatus
+		want bool
 	}{
-		{"queue drained", domain.StatusBusy, 0, false},
-		{"back and busy", domain.StatusOffline, 9, true},
-		{"back and idle", domain.StatusOffline, 0, true},
-		{"finished warming", domain.StatusWarming, 0, true},
+		{"no longer full", domain.StatusBusy, false},
+		{"back", domain.StatusOffline, true},
+		{"finished warming", domain.StatusWarming, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ep := scheduleTestEndpoint("ok", tc.from)
 			checker := scheduleTestChecker(t, &hangingClient{}, ep)
-			checker.SetLoadAwareness(3, fakeLoad{tc.queue, true})
 			fired := make(chan struct{}, 1)
 			checker.SetRecoveryCallback(RecoveryCallbackFunc(func(context.Context, *domain.Endpoint) error {
 				fired <- struct{}{}

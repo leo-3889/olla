@@ -357,20 +357,11 @@ type ProxyConfig struct {
 	// via ProxyConfig.Validate - entries must be 4xx/5xx.
 	RetryOnStatus  []int               `yaml:"retry_on_status"`
 	StickySessions StickySessionConfig `yaml:"sticky_sessions"`
-	// BusyQueueDepth is the FLEET-DEFAULT arm for load-aware Busy steering: a
-	// probe-healthy endpoint whose engine queue depth (admitted count:
-	// processing + queued, not the waiting queue alone) is at or above this
-	// value is graded Busy (routable, SWRR weight 0.3) so NEW conversations
-	// steer away from a saturating node before it starts refusing.
-	// Default 8; 0 = off fleet-wide. Individual endpoints override it with
-	// their own busy_queue_depth (endpoint config), which is how a fleet mixes
-	// thresholds per host. Nothing is graded while the resolved threshold is
-	// 0 or the queue signal is absent or older than 90s.
-	// Requires runtime_metrics on the endpoint: the queue signal is the engine
-	// scrape under the sampler, and the llm_runtime queue_depth gauge under
-	// metrics_source influx (influxRuntimeMetricsProvider.QueueDepthFor), so
-	// grading is armed in BOTH metrics modes. It stays inert when the queue
-	// signal is absent, zero, or older than 90s.
+	// BusyQueueDepth is the number of requests (running + queued) from which an
+	// endpoint is Busy. The least-load balancer sends new conversations to a
+	// peer or to a lower priority instead; the other balancers keep using a Busy
+	// endpoint, "priority" at a reduced weight. Default 8; 0 = never. Endpoints
+	// override it with their own busy_queue_depth. Needs load_probe.enabled.
 	BusyQueueDepth        int           `yaml:"busy_queue_depth"`
 	ConnectionTimeout     time.Duration `yaml:"connection_timeout"`
 	ConnectionKeepAlive   time.Duration `yaml:"connection_keep_alive"`
@@ -412,34 +403,28 @@ func (p ProxyConfig) Validate() error {
 	return nil
 }
 
-// LoadProbeConfig configures the one round of occupancy probes the gateway
-// fires when a NEW conversation needs a node (a sticky miss). It is not a
-// poller: nothing runs on a timer, and conversations already pinned to a node
-// never trigger a probe (sticky.go returns before the balancer runs).
+// LoadProbeConfig configures how the gateway measures the load of its endpoints.
+// The gateway counts its own requests; each interval it asks every engine for
+// its total to find the requests that came from elsewhere. The least-load
+// balancer and the Busy status both use the result.
 //
 // The measured cost that sets these defaults: radiance answers /health in
 // ~1.0 ms with a 63-byte body, /metrics in ~1.8 ms with a 34 KB body, on the
 // live LAN (2026-11-03, also while 4 generations were mid-flight: 1.1-2.2 ms).
-// Timeout is therefore ~250x the observed cost and only pays out when an
-// engine is wedged.
 type LoadProbeConfig struct {
-	// HealthPath is the endpoint path probed first (default "/health").
+	// HealthPath is the endpoint path read first (default "/health").
 	HealthPath string `yaml:"health_path"`
 	// ActiveField is the JSON number in that response counting admitted
 	// requests (default "in_flight": radiance's field). When the path or field
-	// is absent the probe falls back to the endpoint's /metrics gauges via the
-	// runtime dialect, and finally to the gateway's own connection count.
+	// is absent the endpoint's /metrics gauges are read instead. An endpoint with
+	// neither is judged on the gateway's own requests alone.
 	ActiveField string `yaml:"active_field"`
-	// Timeout bounds ONE endpoint probe. An endpoint that does not answer
-	// inside it is reported as unknown and ranks on the gateway's own live
-	// connection count, not on a fabricated zero.
+	// Interval is how often each endpoint is asked (default 5s).
+	Interval time.Duration `yaml:"interval"`
+	// Timeout bounds one read (default 2s). No request waits for it.
 	Timeout time.Duration `yaml:"timeout"`
-	// FanOutBudget bounds the whole parallel round. It must be >= Timeout
-	// (a budget below the per-probe timeout would cancel every probe while it
-	// was still within its own allowance). Keep it small: this is added to the
-	// first request of a new conversation.
-	FanOutBudget time.Duration `yaml:"fan_out_budget"`
-	// Enabled is the master switch: false = no probe round is ever issued.
+	// Enabled is the master switch: false = nothing is measured, and no endpoint
+	// is Busy because of its load.
 	Enabled bool `yaml:"enabled"`
 }
 
@@ -452,10 +437,13 @@ func (l LoadProbeConfig) Validate() error {
 		return nil
 	}
 	if l.Timeout <= 0 {
-		return errors.New("load_probe.timeout must be > 0 when load_probe.enabled (a zero timeout cancels every probe before it is sent)")
+		return errors.New("load_probe.timeout must be > 0 when load_probe.enabled (a zero timeout cancels every read before it is sent)")
 	}
-	if l.FanOutBudget > 0 && l.FanOutBudget < l.Timeout {
-		return fmt.Errorf("load_probe.fan_out_budget (%s) must be >= load_probe.timeout (%s): the round cannot end before its own probes are allowed to finish", l.FanOutBudget, l.Timeout)
+	if l.Interval < time.Second {
+		return fmt.Errorf("load_probe.interval must be at least 1s when load_probe.enabled, got %s", l.Interval)
+	}
+	if l.Timeout > l.Interval {
+		return fmt.Errorf("load_probe.timeout (%s) must not exceed load_probe.interval (%s): a hanging endpoint would delay the next read of all", l.Timeout, l.Interval)
 	}
 	if l.HealthPath != "" && l.HealthPath[0] != '/' {
 		return fmt.Errorf("load_probe.health_path must start with '/' (got %q)", l.HealthPath)
@@ -535,9 +523,8 @@ type EndpointConfig struct {
 	Priority       *int                  `yaml:"priority"`
 	RuntimeMetrics *RuntimeMetricsConfig `yaml:"runtime_metrics,omitempty"`
 	// BusyQueueDepth overrides proxy.busy_queue_depth for THIS endpoint only:
-	// Busy grading threshold on the engine's admitted-request count
-	// (processing + queued). Unset = inherit the global (default 8);
-	// 0 = this host is never graded Busy. Negative is a boot error.
+	// the number of requests (running + queued) from which it is Busy. Unset =
+	// inherit the global (default 8); 0 = never Busy. Negative is a boot error.
 	BusyQueueDepth *int          `yaml:"busy_queue_depth,omitempty"`
 	URL            string        `yaml:"url"`
 	Name           string        `yaml:"name"`

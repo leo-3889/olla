@@ -126,15 +126,16 @@ func (s *ModelDiscoveryService) LogErrorsWithContext(err error) {
 	s.logger.WarnWithContext(fmt.Sprintf("Regular discovery failed (%s)", userMsg), "", logCtx)
 }
 
-// DiscoverAll discovers models from all healthy endpoints
+// DiscoverAll discovers models from all routable endpoints. Busy ones count: an
+// endpoint that is loaded all day would otherwise keep a stale model list.
 func (s *ModelDiscoveryService) DiscoverAll(ctx context.Context) error {
-	endpoints, err := s.endpointRepo.GetHealthy(ctx)
+	endpoints, err := s.endpointRepo.GetRoutable(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get healthy endpoints: %w", err)
+		return fmt.Errorf("failed to get routable endpoints: %w", err)
 	}
 
 	if len(endpoints) == 0 {
-		s.logger.Debug("No healthy endpoints available for discovery")
+		s.logger.Debug("No routable endpoints available for discovery")
 		return nil
 	}
 

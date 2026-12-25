@@ -34,7 +34,9 @@ type ProxyServiceWrapper struct {
 	loadBalancer domain.EndpointSelector
 	// stickyWrapper is non-nil when sticky sessions are enabled; held separately
 	// so Stop() can shut down its background goroutine.
-	stickyWrapper    *balancer.StickySessionWrapper
+	stickyWrapper *balancer.StickySessionWrapper
+	// loadTracker is non-nil when load_probe is enabled; Stop() ends its polling.
+	loadTracker      *loadprobe.Tracker
 	endpointRepo     domain.EndpointRepository
 	discoveryService ports.DiscoveryService
 	statsCollector   ports.StatsCollector
@@ -87,7 +89,7 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 		s.discoveryService = discService
 	}
 
-	// Create load balancer (load-probe wiring inside: Start sits at the
+	// Create load balancer (load tracking is wired inside: Start sits at the
 	// gocognit ceiling, and the wiring is a factory-construction concern).
 	balancerFactory := s.newBalancerFactory()
 
@@ -178,6 +180,9 @@ func (s *ProxyServiceWrapper) Stop(ctx context.Context) error {
 
 	if s.stickyWrapper != nil {
 		s.stickyWrapper.Stop()
+	}
+	if s.loadTracker != nil {
+		s.loadTracker.Stop()
 	}
 
 	// Call Cleanup on the proxy engine if it supports it. This stops the
@@ -311,53 +316,45 @@ func (s *ProxyServiceWrapper) SetSecurityService(securityService *SecurityServic
 	s.securityService = securityService
 }
 
-// newBalancerFactory builds the balancer factory and wires the
-// assignment-time occupancy probe when proxy.load_probe is armed for
-// "least-load". SetLoadProber must precede Create: the registration closure
-// reads the prober there.
+// newBalancerFactory builds the balancer factory. With load_probe enabled it also
+// starts the load tracker and hands it to its two readers: the least-load
+// selector and the endpoint repository, which reports a full endpoint as Busy.
+// SetLoadTracker must precede Create: the registration closure reads it there.
 func (s *ProxyServiceWrapper) newBalancerFactory() *balancer.Factory {
 	factory := balancer.NewFactory(s.statsCollector)
 	s.logLoadProbeConfig()
-	if s.config.LoadProbe.Enabled && s.config.LoadBalancer == balancer.DefaultBalancerLeastLoad {
-		factory.SetLoadProber(loadprobe.New(s.config.LoadProbe))
+	if !s.config.LoadProbe.Enabled {
+		return factory
+	}
+	s.loadTracker = loadprobe.NewTracker(s.config.LoadProbe, s.config.BusyQueueDepth, s.statsCollector)
+	factory.SetLoadTracker(s.loadTracker)
+	if s.endpointRepo != nil {
+		if repo, ok := s.endpointRepo.(interface {
+			SetOverloaded(fn func(*domain.Endpoint) bool)
+		}); ok {
+			repo.SetOverloaded(s.loadTracker.Busy)
+		}
+		s.loadTracker.Start(s.endpointRepo.GetAll)
 	}
 	return factory
 }
 
-// logLoadProbeConfig states in ONE line per combination what the assignment-time
-// occupancy probe will actually do, and says so LOUDLY when a knob is inert -
-// the same doctrine as retry_on_status and sticky_sessions key_sources: a
-// silently inert knob reads as "the feature is broken" in the field.
-//
-// Both half-configured shapes warn: load_probe enabled on a balancer that never
-// probes, and "least-load" selected with the probe disabled (it then runs the
-// priority/SWRR path and looks like a balancer that does nothing). Only the
-// armed combination logs the "armed" Info - reporting success for a probe that
-// is wired to nothing is worse than silence.
-//
-// Off by default: with load_probe disabled and a non-least-load balancer
-// nothing is logged and the gateway behaves exactly as a build without the
-// feature. SetLoadProber must run BEFORE the balancer factory's Create (the
-// registration closure reads the prober there).
+// logLoadProbeConfig states in one line what load tracking will do, and warns
+// when least-load was chosen without it: it then runs as "priority" and looks
+// like a balancer that does nothing.
 func (s *ProxyServiceWrapper) logLoadProbeConfig() {
-	leastLoad := s.config.LoadBalancer == balancer.DefaultBalancerLeastLoad
 	if !s.config.LoadProbe.Enabled {
-		if leastLoad {
-			s.logger.Warn("proxy.load_balancer is \"least-load\" but proxy.load_probe.enabled is false: no occupancy signal exists, so it runs as \"priority\" (SWRR) until load_probe.enabled",
+		if s.config.LoadBalancer == balancer.DefaultBalancerLeastLoad {
+			s.logger.Warn("proxy.load_balancer is \"least-load\" but proxy.load_probe.enabled is false: no load is measured, so it runs as \"priority\" (SWRR) and no endpoint overflows",
 				"load_balancer", s.config.LoadBalancer)
 		}
 		return
 	}
-	if !leastLoad {
-		s.logger.Warn("proxy.load_probe.enabled has no effect unless proxy.load_balancer is \"least-load\"",
-			"load_balancer", s.config.LoadBalancer)
-		return
-	}
-	s.logger.Info("Load probe armed",
+	s.logger.Info("Load tracking armed",
+		"interval", s.config.LoadProbe.Interval,
 		"timeout", s.config.LoadProbe.Timeout,
-		"fan_out_budget", s.config.LoadProbe.FanOutBudget,
-		"health_path", s.config.LoadProbe.HealthPath,
-		"active_field", s.config.LoadProbe.ActiveField)
+		"busy_queue_depth", s.config.BusyQueueDepth,
+		"load_balancer", s.config.LoadBalancer)
 }
 
 // applyStickySessions wraps the current load balancer with KV-cache affinity routing

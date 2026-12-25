@@ -135,7 +135,7 @@ func writeEndpointPrometheusMetrics(b *strings.Builder, all []*domain.Endpoint, 
 			connections: float64(connectionStats[url]),
 			priority:    float64(endpoint.Priority),
 		}
-		if endpoint.Status == domain.StatusHealthy {
+		if endpoint.Status.IsRoutable() {
 			sample.up = 1
 		}
 		if hasStats {
@@ -152,7 +152,7 @@ func writeEndpointPrometheusMetrics(b *strings.Builder, all []*domain.Endpoint, 
 		samples = append(samples, sample)
 	}
 
-	writePrometheusHelpType(b, "olla_endpoint_up", "gauge", "Whether the endpoint is healthy (1) or not (0)")
+	writePrometheusHelpType(b, "olla_endpoint_up", "gauge", "Whether the endpoint takes requests (1) or not (0)")
 	writePrometheusHelpType(b, "olla_endpoint_requests_total", "counter", "Total requests handled by endpoint")
 	writePrometheusHelpType(b, "olla_endpoint_connections", "gauge", "Active connections for endpoint")
 	writePrometheusHelpType(b, "olla_endpoint_success_rate_percent", "gauge", "Endpoint success rate percentage")

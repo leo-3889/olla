@@ -28,7 +28,6 @@ type DiscoveryService struct {
 	logger         logger.StyledLogger
 	registry       domain.ModelRegistry
 	endpointRepo   domain.EndpointRepository
-	loadReader     health.LoadReader
 	config         *config.DiscoveryConfig
 	// modelCapabilities mirrors the top-level config model_capabilities map
 	// (operator per-model declarations); installed once at wiring time.
@@ -43,11 +42,6 @@ type DiscoveryService struct {
 	// Stored atomically because SetPurgeDeadEndpointsFn is called from the main goroutine
 	// while the health-check goroutine may concurrently invoke the callback.
 	purgeDeadFn atomic.Pointer[func([]*domain.Endpoint)]
-	// Load-aware Busy grading params (proxy.busy_queue_depth). The health
-	// checker is created in Start(), and the app wiring calls SetLoadAwareness
-	// before any service starts, so the params are stashed here and applied
-	// when the checker comes into existence.
-	busyQueueDepth float64
 }
 
 // NewDiscoveryService creates a new discovery service
@@ -123,7 +117,6 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 	}
 
 	s.healthChecker = health.NewHTTPHealthCheckerWithDefaults(s.endpointRepo, s.logger)
-	s.armLoadAwareGrading()
 
 	// Evict sticky session entries for backends that LEFT THE FLEET. The purgeFn
 	// is nil when sticky sessions are disabled, making this callback a cheap
@@ -223,22 +216,6 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 }
 
 // Stop gracefully shuts down discovery components
-// armLoadAwareGrading wires the queue reader into the health checker and
-// reports the result once. The boot line is gated on the checker's own
-// accessor - the single source of truth for "armed" - so the logged
-// sentence and the grading state cannot drift apart if arming ever grows a
-// path that does not go through the config field. Extracted from Start so
-// the pinned gocognit budget for Start stays green.
-func (s *DiscoveryService) armLoadAwareGrading() {
-	if s.busyQueueDepth <= 0 || s.loadReader == nil {
-		return
-	}
-	s.healthChecker.SetLoadAwareness(s.busyQueueDepth, s.loadReader)
-	if s.healthChecker.LoadAwarenessArmed() {
-		s.logger.Info("Load-aware Busy grading armed", "queue_depth_threshold", s.busyQueueDepth)
-	}
-}
-
 func (s *DiscoveryService) Stop(ctx context.Context) error {
 	s.logger.Info(" Stopping discovery service")
 
@@ -331,19 +308,6 @@ func (s *DiscoveryService) RefreshEndpoints(ctx context.Context) error {
 // SetStatsService sets the stats service dependency
 func (s *DiscoveryService) SetStatsService(statsService *StatsService) {
 	s.statsService = statsService
-}
-
-// SetLoadAwareness arms load-aware Busy grading (proxy.busy_queue_depth,
-// reader = runtime-metrics sampler). threshold <= 0 is inert. Safe at any
-// point in the lifecycle: the checker is created in Start(), which runs AFTER
-// the app wiring phase, so the params are stashed on the service and applied
-// when the checker is constructed (and immediately, if it already exists).
-func (s *DiscoveryService) SetLoadAwareness(threshold float64, reader health.LoadReader) {
-	s.busyQueueDepth = threshold
-	s.loadReader = reader
-	if s.healthChecker != nil {
-		s.healthChecker.SetLoadAwareness(threshold, reader)
-	}
 }
 
 // SetPurgeDeadEndpointsFn registers a function the health checker calls with the

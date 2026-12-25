@@ -30,10 +30,10 @@ If you run one backend, or short stateless requests, use upstream.
 
 | Area | Addition |
 |---|---|
-| **Load balancing** | `least-load` strategy that asks each engine for its load · even rotation between backends of equal priority |
+| **Load balancing** | `least-load` strategy: new conversations go to the least busy backend and overflow to lower priorities · even rotation between backends of equal priority |
 | **Sticky sessions** | One key per conversation, taken from its first user message · works for long prompts · short outages do not move a conversation |
 | **Failover** | `retry_on_status`: try the next backend on chosen status codes, before any byte reaches the client |
-| **Health** | `busy` grading from the engine's queue, still routable · optional overall status based on the models you care about |
+| **Health** | `busy` status when an endpoint reaches its request limit · optional overall status based on the models you care about |
 | **Models** | Aliases appear in model lists with what they support · image and audio support, including Anthropic image messages |
 | **Dashboard** | Engine speed, cache and queue · per-model figures since start · power, cost and GPU views from InfluxDB |
 | **Access** | `gate_internal_api`: apply the dashboard's address and host rules to `/internal/*` and `/version` |
@@ -47,8 +47,6 @@ Most additions are off until you enable them. These are not:
 - The `priority` strategy rotates evenly between equal backends; upstream picks at random by weight.
 - Status and `endpoints_up` count busy endpoints as up.
 - An unknown name in `sticky_sessions.key_sources` stops startup instead of being ignored.
-- With `runtime_metrics` enabled on an endpoint, it is marked busy from 8 queued
-  requests (`proxy.busy_queue_depth`, `0` turns this off).
 
 ## Relation to upstream
 
