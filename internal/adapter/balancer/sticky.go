@@ -33,7 +33,7 @@ type StickyOutcome = domain.StickyOutcome
 // converges quickly in practice.
 type StickySessionWrapper struct {
 	inner        domain.EndpointSelector
-	store        *ttlcache.Cache[string, string]
+	store        *ttlcache.Cache[string, stickyPin]
 	resultCounts map[string]uint64
 	sourceCounts map[string]uint64
 	cfg          config.StickySessionConfig
@@ -43,6 +43,21 @@ type StickySessionWrapper struct {
 	// increments, so a mutex is cheaper than per-source atomics here.
 	mu sync.Mutex
 }
+
+// stickyPin is where one conversation lives. Values are replaced, never mutated:
+// readers hold them without a lock.
+type stickyPin struct {
+	awaySince time.Time // when home first could not serve; zero while it can
+	home      string    // backend URL holding the warm KV cache
+	away      string    // backend serving the conversation meanwhile
+}
+
+// awayGrace is how long a conversation waits for its home before it settles on
+// the backend that took over. It has to outlast a health blip (46s measured), so
+// one does not migrate the fleet's conversations, and stay short enough that a
+// node that swapped its model or died does not hold on to them. A package var so
+// tests can shrink it.
+var awayGrace = 2 * time.Minute
 
 // recordOutcome counts a routing decision for /internal/stats/sticky.
 func (s *StickySessionWrapper) recordOutcome(result, source string) {
@@ -63,9 +78,9 @@ func NewStickySessionWrapper(inner domain.EndpointSelector, cfg config.StickySes
 		slog.Warn("sticky sessions TTL is zero — sessions will never expire by TTL")
 	}
 
-	store := ttlcache.New[string, string](
-		ttlcache.WithTTL[string, string](idleTTL),
-		ttlcache.WithCapacity[string, string](cfg.MaxSessions),
+	store := ttlcache.New[string, stickyPin](
+		ttlcache.WithTTL[string, stickyPin](idleTTL),
+		ttlcache.WithCapacity[string, stickyPin](cfg.MaxSessions),
 	)
 
 	return &StickySessionWrapper{
@@ -129,22 +144,30 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 
 	// ttlcache.Get refreshes the sliding TTL automatically.
 	item := s.store.Get(key)
+	var pin stickyPin
 	if item != nil {
-		pinnedURL := item.Value()
-		for _, ep := range endpoints {
-			if ep.Status.IsRoutable() && ep.URLString == pinnedURL {
-				// Sticky hit — backend is still alive and serving this model.
-				s.recordOutcome("hit", source)
-				if outcome != nil {
-					outcome.Result = "hit"
-					outcome.Source = source
-				}
-				return ep, nil
+		pin = item.Value()
+		if ep := routableByURL(endpoints, pin.home); ep != nil {
+			// Sticky hit — backend is still alive and serving this model.
+			if pin.away != "" {
+				s.store.Set(key, stickyPin{home: pin.home}, ttlcache.DefaultTTL)
 			}
+			s.recordOutcome("hit", source)
+			if outcome != nil {
+				outcome.Result = "hit"
+				outcome.Source = source
+			}
+			return ep, nil
 		}
 	}
 
-	chosen, err := s.inner.Select(ctx, endpoints)
+	// While away from home, stay with the backend that already took over: it has
+	// the conversation cached by now, a third one would start cold.
+	chosen := routableByURL(endpoints, pin.away)
+	var err error
+	if chosen == nil {
+		chosen, err = s.inner.Select(ctx, endpoints)
+	}
 	if err != nil {
 		// Record before returning: an inner selector failure pins nothing, so
 		// it IS a miss, and these balancer-side failures (selector errors, an
@@ -159,19 +182,26 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 	}
 
 	result := "miss"
-	if item != nil {
-		// Blip: the pinned backend is present (this candidate list is
-		// per-model and registry-scoped) but currently non-routable. Ride
-		// the turn out on the inner selector and KEEP the pin — no store.Set.
-		// The old behaviour overwrote the entry with the surviving node, so
-		// one 46s health blip migrated every conversation on that node and
-		// none of them ever went home: a permanent, self-inflicted KV-cache
-		// cold start on the whole fleet. With the pin kept, the conversation
-		// returns to its warm node the moment it recovers.
-		result = "bypass"
-	} else {
+	now := time.Now()
+	switch {
+	case item == nil:
 		// First turn of a conversation — pin the chosen backend.
-		s.store.Set(key, chosen.URLString, ttlcache.DefaultTTL)
+		s.store.Set(key, stickyPin{home: chosen.URLString}, ttlcache.DefaultTTL)
+	case pin.awaySince.IsZero() || now.Sub(pin.awaySince) < awayGrace:
+		// Home is not a candidate: unhealthy, already tried by this request, or no
+		// longer serving the model. Keep it for a while, so that a blip does not
+		// migrate every conversation on the node into a cold KV cache.
+		result = "bypass"
+		since := pin.awaySince
+		if since.IsZero() {
+			since = now
+		}
+		s.store.Set(key, stickyPin{home: pin.home, away: chosen.URLString, awaySince: since}, ttlcache.DefaultTTL)
+	default:
+		// Home stayed away too long to be a blip. Without this, an active
+		// conversation kept its dead pin alive and never settled anywhere.
+		result = "repin"
+		s.store.Set(key, stickyPin{home: chosen.URLString}, ttlcache.DefaultTTL)
 	}
 
 	s.recordOutcome(result, source)
@@ -183,6 +213,19 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 	return chosen, nil
 }
 
+// routableByURL returns the routable candidate at url, or nil.
+func routableByURL(endpoints []*domain.Endpoint, url string) *domain.Endpoint {
+	if url == "" {
+		return nil
+	}
+	for _, ep := range endpoints {
+		if ep.URLString == url && ep.Status.IsRoutable() {
+			return ep
+		}
+	}
+	return nil
+}
+
 // PurgeDeadEndpoints removes session entries that point to backends ABSENT
 // from the provided endpoint set. The contract is REGISTRY membership, not
 // health: callers must pass every registered endpoint (GetAll), healthy or
@@ -191,7 +234,7 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 // delete every pin to a node the moment it flapped unhealthy, which -
 // combined with Select's pin-overwrite on repin - turned a 46s blip into a
 // fleet-wide KV cold start. Blips are now ridden out by Select (bypass).
-// Pins to a permanently dead node age out through the idle TTL.
+// Pins to a permanently dead node move after awayGrace.
 func (s *StickySessionWrapper) PurgeDeadEndpoints(registered []*domain.Endpoint) {
 	alive := make(map[string]struct{}, len(registered))
 	for _, ep := range registered {
@@ -205,8 +248,8 @@ func (s *StickySessionWrapper) PurgeDeadEndpoints(registered []*domain.Endpoint)
 	// supported"). One pin per call is exactly the defect that left every pin of
 	// a retired endpoint alive for the whole idle TTL.
 	var dead []string
-	s.store.Range(func(item *ttlcache.Item[string, string]) bool {
-		if _, ok := alive[item.Value()]; !ok {
+	s.store.Range(func(item *ttlcache.Item[string, stickyPin]) bool {
+		if _, ok := alive[item.Value().home]; !ok {
 			dead = append(dead, item.Key())
 		}
 		return true
@@ -347,7 +390,8 @@ func stickyKeyFromFirstTurn(body []byte, modelName string) (string, string) {
 	var first, system string
 	if msgs := gjson.GetBytes(body, "messages"); msgs.IsArray() {
 		msgs.ForEach(func(_, turn gjson.Result) bool {
-			if turn.Get("role").String() == "system" {
+			// OpenAI's newer models call the system prompt "developer".
+			if role := turn.Get("role").String(); role == "system" || role == "developer" {
 				if system == "" {
 					system = turn.Get("content").Raw
 				}
@@ -442,7 +486,7 @@ func stickyKeyFromIP(r *http.Request, modelName string) (string, string) {
 // StickyStats holds a point-in-time snapshot of sticky session activity.
 type StickyStats struct {
 
-	// Results counts Select outcomes by label (hit/miss/bypass/no_key) and
+	// Results counts Select outcomes by label (hit/miss/bypass/repin/no_key) and
 	// Sources by producing key source; both are wrapper-level, unlike the
 	// ttlcache hits/misses above which are store lookups. SessionsByEndpoint
 	// maps pinned backend URL -> live session count: the per-node answer
@@ -474,8 +518,8 @@ func (s *StickySessionWrapper) Stats() StickyStats {
 	s.mu.Unlock()
 
 	byEndpoint := make(map[string]int)
-	s.store.Range(func(item *ttlcache.Item[string, string]) bool {
-		byEndpoint[item.Value()]++
+	s.store.Range(func(item *ttlcache.Item[string, stickyPin]) bool {
+		byEndpoint[item.Value().home]++
 		return true
 	})
 

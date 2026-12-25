@@ -39,7 +39,7 @@ func healthyEndpoint(url string) []*domain.Endpoint {
 
 func modelInput(reg *mockModelRegistry, healthy []*domain.Endpoint, stats map[string]ports.ModelStats, alias *registry.AliasResolver) *Input {
 	return &Input{
-		Healthy:       healthy,
+		Routable:      healthy,
 		ModelStats:    stats,
 		ModelRegistry: reg,
 		AliasResolver: alias,

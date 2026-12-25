@@ -90,17 +90,20 @@ Sessions do not live forever. Three mechanisms remove them:
 
 **LRU eviction**: when the store reaches `max_sessions`, the least-recently-used entry is evicted to make room. Under normal load this should never occur; it acts as a safety cap to bound memory usage.
 
-**Health-based purge**: when the health checker transitions a backend to an unhealthy state, Olla immediately calls `PurgeDeadEndpoints` with the current routable set. Any session entry pointing to the now-dead backend is deleted without waiting for TTL. The next request for that session falls through to the underlying balancer and receives a `repin`.
+**Removed backends**: when a backend leaves the configuration, its entries are deleted. A backend that is only unhealthy keeps them.
+
+When the pinned backend cannot serve a turn (it is down, or it no longer lists the model), another backend takes over and the outcome is `bypass`. Later turns stay with that same backend. If the pinned one returns within 2 minutes the conversation goes back to its warm cache; after that the pin moves (`repin`).
 
 !!! note "Busy endpoints are not purged"
-    A backend in the **Busy** state is still considered routable (`IsRoutable() == true`). Sticky sessions are preserved through Busy transitions; the backend is overloaded but still serving. A purge fires only when an endpoint transitions **from** a routable state (Healthy, Busy, Warming) **to** any non-routable state (Unhealthy, Offline, Unknown, ConfigError, RateLimited). Unknown→Unhealthy does not trigger a purge because Unknown is already non-routable and nothing could have been pinned to it.
+    A backend in the **Busy** state is still considered routable (`IsRoutable() == true`). Sticky sessions are preserved through Busy transitions; the backend is overloaded but still serving.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Active: First request (miss)
     Active --> Active: Subsequent requests (hit, TTL refreshed)
     Active --> Expired: Idle longer than idle_ttl_seconds
-    Active --> Purged: Backend becomes unhealthy
+    Active --> Active: Backend away over 2 minutes (repin)
+    Active --> Purged: Backend leaves the configuration
     Active --> Evicted: LRU cap (max_sessions) reached
     Expired --> [*]
     Purged --> [*]
@@ -113,8 +116,8 @@ Olla writes three response headers so clients and operators can observe affinity
 
 | Header | Values | Meaning |
 |---|---|---|
-| `X-Olla-Sticky-Session` | `hit` / `miss` / `repin` / `disabled` | Outcome of the affinity lookup for this request |
-| `X-Olla-Sticky-Key-Source` | `session_header` / `first_user_message` / `prefix_hash` / `auth_header` / `ip` / `none` | Which key source was used (absent when outcome is `disabled`) |
+| `X-Olla-Sticky-Session` | `hit` / `miss` / `bypass` / `repin` / `no_key` | Outcome of the affinity lookup for this request |
+| `X-Olla-Sticky-Key-Source` | `session_header` / `first_user_message` / `prefix_hash` / `auth_header` / `ip` / `none` | Which key source was used (`none` when outcome is `no_key`) |
 | `X-Olla-Session-ID` | _(echoed from request)_ | Present in the response only when the client sent `X-Olla-Session-ID`; lets stateless clients confirm the header was received |
 
 Example: first request (miss), client provides explicit session ID:
@@ -169,11 +172,13 @@ proxy:
 
     prefix_hash_bytes: 512      # bytes of the messages field to hash for prefix_hash source;
                                 # larger values reduce false collisions at a small CPU cost
-    key_scan_bytes: 65536       # leading body bytes the handler buffers to compute a key.
+    key_scan_bytes: 16777216    # leading body bytes the handler buffers to compute a key.
                                 # The handler reads max(prefix_hash_bytes, key_scan_bytes)
                                 # and restores the body. Required by first_user_message: a
                                 # system prompt is routinely tens of kilobytes, so with a
                                 # 512-byte read the source never reaches the user turn.
+                                # A longer body gets no key: keep this in step with
+                                # server.request_limits.max_body_size.
 ```
 
 The only env var exposed for this feature is `OLLA_PROXY_STICKY_SESSIONS_ENABLED` (boolean). The remaining fields are configuration-file only.

@@ -31,7 +31,7 @@ func (e *HostEvaluator) Evaluate(_ context.Context, in *Input) *Result {
 		return &Result{Status: StatusCritical, HasTraffic: hasTraffic}
 	}
 
-	healthyRatio := float64(len(in.Healthy)) / float64(len(in.All))
+	healthyRatio := float64(len(in.Routable)) / float64(len(in.All))
 
 	var healthVerdict string
 	switch {

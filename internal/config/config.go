@@ -119,7 +119,7 @@ func DefaultConfig() *Config {
 				// cascade as the fallback for bodies with no user turn.
 				KeySources:      []string{"session_header", "first_user_message", "prefix_hash", "auth_header"},
 				PrefixHashBytes: 512,
-				KeyScanBytes:    65536,
+				KeyScanBytes:    16 << 20,
 			},
 
 			// Off by default: no probe round is ever issued, so a default run is

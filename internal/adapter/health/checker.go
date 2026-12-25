@@ -31,11 +31,9 @@ const (
 	// 5s is the fleet's configured check_interval, so the GUI clock and the
 	// probes agree.
 	DefaultHealthCheckInterval = 5 * time.Second
-	// Per-tick probe budget, deliberately DECOUPLED from the tick cadence:
-	// halving the interval (30s -> 10s) must not halve the budget below the
-	// fleet's check_timeout (10s live) - derive-from-interval/2 cancelled
-	// slow-but-alive probes at 5s. 15s covers one full probe round with slack.
-	HealthCheckTickBudget          = 15 * time.Second
+	// Least time one scheduled check gets, retries included. An endpoint with a
+	// longer check_timeout gets that instead (see checkBudget).
+	HealthCheckMinBudget           = 15 * time.Second
 	LogThrottleInterval            = 2 * time.Minute
 	DefaultRecoveryCallbackTimeout = 10 * time.Second
 )
@@ -52,8 +50,13 @@ type HTTPHealthChecker struct {
 	loadReader   LoadReader
 	healthClient *HealthClient
 
-	ticker         *time.Ticker
-	stopCh         chan struct{}
+	ticker *time.Ticker
+	stopCh chan struct{}
+	// slots bounds how many scheduled checks run at once. inFlight holds the URLs
+	// being checked, so a check that outlasts a tick is not started twice.
+	slots    chan struct{}
+	inFlight sync.Map
+
 	busyQueueDepth float64
 	isRunning      atomic.Bool
 }
@@ -154,6 +157,7 @@ func NewHTTPHealthChecker(repository domain.EndpointRepository, logger logger.St
 		repository:       repository,
 		logger:           logger,
 		stopCh:           make(chan struct{}),
+		slots:            make(chan struct{}, DefaultConcurrentChecks),
 		recoveryCallback: NoOpRecoveryCallback{},
 	}
 }
@@ -266,27 +270,32 @@ func (c *HTTPHealthChecker) healthCheckLoop(ctx context.Context) {
 							"panic", r)
 					}
 				}()
-				// Derive from the loop's own context so in-flight checks are
-				// cancelled when the checker shuts down, rather than running
-				// to their full timeout against an already-stopped service.
-				checkCtx, cancel := context.WithTimeout(ctx, HealthCheckTickBudget)
-				defer cancel()
-				c.performHealthChecks(checkCtx)
+				// The loop does not wait: a node that hangs until its timeout must
+				// not delay noticing that another one went down. The checks derive
+				// from the loop's own context, so shutdown cancels them.
+				c.performHealthChecks(ctx)
 			}()
 		}
 	}
 }
 
-func (c *HTTPHealthChecker) performHealthChecks(ctx context.Context) {
+// checkBudget is how long one scheduled check may take: at least one full attempt.
+func checkBudget(endpoint *domain.Endpoint) time.Duration {
+	return max(HealthCheckMinBudget, endpoint.CheckTimeout+time.Second)
+}
+
+// performHealthChecks starts a check for every endpoint that is due and not already
+// being checked. The returned group is done when they are.
+func (c *HTTPHealthChecker) performHealthChecks(ctx context.Context) *sync.WaitGroup {
+	var wg sync.WaitGroup
 	endpoints, err := c.repository.GetAll(ctx)
 	if err != nil {
 		c.logger.Error("Failed to get endpoints for health checking",
 			"error", domain.NewEndpointError("get_endpoints", "repository", err))
-		return
+		return &wg
 	}
 
 	now := time.Now()
-	var wg sync.WaitGroup
 
 	endpointsToCheck := make([]*domain.Endpoint, 0, len(endpoints))
 
@@ -300,35 +309,42 @@ func (c *HTTPHealthChecker) performHealthChecks(ctx context.Context) {
 		if !endpoint.RateLimitedUntil.IsZero() && now.Before(endpoint.RateLimitedUntil) {
 			continue
 		}
+		if _, running := c.inFlight.LoadOrStore(endpoint.GetURLString(), struct{}{}); running {
+			continue
+		}
 		endpointsToCheck = append(endpointsToCheck, endpoint)
 	}
 
 	if len(endpointsToCheck) == 0 {
-		return
+		return &wg
 	}
 
 	c.logger.Debug("Performing health checks", "endpoints_to_check", len(endpointsToCheck))
-
-	// Limit concurrency to avoid overwhelming the health client
-	semaphore := make(chan struct{}, DefaultConcurrentChecks)
 
 	for _, endpoint := range endpointsToCheck {
 		wg.Add(1)
 		go func(ep *domain.Endpoint) {
 			defer wg.Done()
+			defer c.inFlight.Delete(ep.GetURLString())
 
 			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
+			case c.slots <- struct{}{}:
+				defer func() { <-c.slots }()
 			case <-ctx.Done():
 				return
 			}
 
-			c.checkEndpointSafely(ctx, ep)
+			checkCtx, cancel := context.WithTimeout(ctx, checkBudget(ep))
+			defer cancel()
+			c.checkEndpointSafely(checkCtx, ep)
 		}(endpoint)
 	}
 
-	wg.Wait()
+	return &wg
+}
+
+func isUp(s domain.EndpointStatus) bool {
+	return s == domain.StatusHealthy || s == domain.StatusBusy
 }
 
 func (c *HTTPHealthChecker) checkEndpointSafely(ctx context.Context, endpoint *domain.Endpoint) {
@@ -392,8 +408,9 @@ func (c *HTTPHealthChecker) checkEndpoint(ctx context.Context, endpoint *domain.
 		return
 	}
 
-	// Trigger recovery callback if endpoint recovered (transitioned to healthy from unhealthy)
-	if statusChanged && newStatus == domain.StatusHealthy && oldStatus != domain.StatusUnknown {
+	// Trigger recovery callback if the endpoint came back. Busy counts as up on both
+	// sides: a queue draining is no recovery, and a node may well return busy.
+	if isUp(newStatus) && !isUp(oldStatus) && oldStatus != domain.StatusUnknown {
 		c.logger.Info("Endpoint recovered, triggering model discovery refresh",
 			"endpoint", endpoint.Name,
 			"was", oldStatus.String())

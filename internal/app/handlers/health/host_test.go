@@ -32,7 +32,7 @@ func mkEndpoints(n, healthyCount int) []*domain.Endpoint {
 func hostInput(all, healthy []*domain.Endpoint, proxy ports.ProxyStats) *Input {
 	return &Input{
 		All:        all,
-		Healthy:    healthy,
+		Routable:   healthy,
 		ProxyStats: proxy,
 		Thresholds: testThresholds(),
 	}

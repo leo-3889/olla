@@ -431,3 +431,21 @@ func TestFallbackGetsOnlyRemainingBudget(t *testing.T) {
 		t.Fatalf("endpoint cost %s: the fallback did not inherit the round budget", elapsed)
 	}
 }
+
+// Halogen and llama.cpp publish their own names for the running/waiting pair.
+// Unread, the node had no known load and ranked behind every node that did.
+func TestMetricsLlamaCppRunningPlusDeferred(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok","vision":{"enabled":true}}`)
+			return
+		}
+		fmt.Fprint(w, "llamacpp:requests_processing 4\nllamacpp:requests_deferred 9\nhalogen:slots 4\n")
+	}))
+	defer srv.Close()
+
+	loads := New(testConfig()).Probe(t.Context(), []*domain.Endpoint{testEndpoint(srv.URL)})
+	if load, ok := loads[srv.URL]; !ok || load.Active != 13 {
+		t.Fatalf("want 13 admitted, got %+v ok=%v", load, ok)
+	}
+}

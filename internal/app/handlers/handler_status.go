@@ -152,12 +152,13 @@ type statusSnapshot struct {
 	modelStats    map[string]ports.ModelStats
 	all           []*domain.Endpoint
 	healthy       []*domain.Endpoint
+	routable      []*domain.Endpoint
 	proxyStats    ports.ProxyStats
 	securityStats ports.SecurityStats
 }
 
 func (a *Application) gatherStatusSnapshot(ctx context.Context) (*statusSnapshot, error) {
-	all, healthy, _, err := a.getEndpointCounts(ctx)
+	all, healthy, routable, err := a.getEndpointCounts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +186,7 @@ func (a *Application) gatherStatusSnapshot(ctx context.Context) (*statusSnapshot
 	return &statusSnapshot{
 		all:             all,
 		healthy:         healthy,
+		routable:        routable,
 		endpointStats:   endpointStats,
 		proxyStats:      proxyStats,
 		securityStats:   securityStats,
@@ -201,7 +203,7 @@ func (a *Application) buildStatusResponse(ctx context.Context, snapshot *statusS
 	}
 
 	response.Proxy = a.buildProxySummary(a.Config.Proxy)
-	response.System = a.buildSystemSummary(ctx, snapshot.all, snapshot.healthy, snapshot.proxyStats, snapshot.securityStats, snapshot.connectionStats, snapshot.endpointStats, snapshot.modelStats)
+	response.System = a.buildSystemSummary(ctx, snapshot.all, snapshot.routable, snapshot.proxyStats, snapshot.securityStats, snapshot.connectionStats, snapshot.endpointStats, snapshot.modelStats)
 	// IDs derive once from the same snapshot so every payload agrees and
 	// colliding siblings stay distinct via positional disambiguators.
 	endpointIDs := buildEndpointIDs(snapshot.all)
@@ -242,7 +244,7 @@ func (a *Application) buildProxySummary(proxyConfig config.ProxyConfig) ProxySum
 // (host or model mode); this function only renders it and the surrounding
 // display fields, so the two health modes stay independent of the response
 // assembly.
-func (a *Application) buildSystemSummary(ctx context.Context, all, healthy []*domain.Endpoint, proxy ports.ProxyStats, security ports.SecurityStats, connections map[string]int64, endpointStats map[string]ports.EndpointStats, modelStats map[string]ports.ModelStats) SystemSummary {
+func (a *Application) buildSystemSummary(ctx context.Context, all, routable []*domain.Endpoint, proxy ports.ProxyStats, security ports.SecurityStats, connections map[string]int64, endpointStats map[string]ports.EndpointStats, modelStats map[string]ports.ModelStats) SystemSummary {
 	var totalConnections, totalTraffic int64
 
 	for url, conn := range connections {
@@ -270,7 +272,7 @@ func (a *Application) buildSystemSummary(ctx context.Context, all, healthy []*do
 
 	in := &health.Input{
 		All:           all,
-		Healthy:       healthy,
+		Routable:      routable,
 		ProxyStats:    proxy,
 		ModelStats:    modelStats,
 		ModelRegistry: a.modelRegistry,
@@ -321,7 +323,7 @@ func (a *Application) buildSystemSummary(ctx context.Context, all, healthy []*do
 		Version:            version.Version,
 		Commit:             version.Commit,
 		Status:             result.Status,
-		EndpointsUp:        format.EndpointsUp(len(healthy), len(all)),
+		EndpointsUp:        format.EndpointsUp(len(routable), len(all)),
 		SuccessRate:        successRateStr,
 		AvgLatency:         format.Latency(proxy.AverageLatency),
 		ActiveConnections:  totalConnections,

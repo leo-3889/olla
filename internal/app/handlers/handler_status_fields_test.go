@@ -593,3 +593,23 @@ func TestEndpointsStatusHandler_LifetimeTokenFields(t *testing.T) {
 		}
 	}
 }
+
+// A busy endpoint is serving. Counting it as down reported a loaded fleet as critical
+// while it answered every request.
+func TestStatusHandler_BusyEndpointIsUp(t *testing.T) {
+	app := &Application{
+		Config: &config.Config{},
+		repository: &mockStatusEndpointRepository{endpoints: []*domain.Endpoint{
+			{Name: "busy", URLString: "http://busy", Status: domain.StatusBusy},
+		}},
+		statsCollector: &mockStatusStatsCollector{},
+		modelRegistry:  &mockStatusModelRegistry{},
+	}
+	w := httptest.NewRecorder()
+	app.statusHandler(w, httptest.NewRequest(http.MethodGet, "/internal/status", nil))
+
+	var resp StatusResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "healthy", resp.System.Status)
+	assert.Equal(t, "1/1", resp.System.EndpointsUp)
+}

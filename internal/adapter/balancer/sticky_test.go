@@ -628,3 +628,42 @@ func TestStickySessionWrapper_PurgeDeadEndpointsEvictsAllPins(t *testing.T) {
 	assert.Equal(t, "miss", out.Result)
 	assert.Equal(t, "insert", out.Result[:0]+"insert") // fresh pin on the surviving endpoint
 }
+
+// A node that swapped its model is healthy but no longer a candidate. The
+// conversation must stay with whoever took over, then settle there; it used to go
+// back to the balancer on every turn for as long as it stayed active.
+//
+//nolint:paralleltest // shrinks the package-wide awayGrace
+func TestStickySessionWrapper_SettlesWhenHomeDropsTheModel(t *testing.T) {
+	defer func(d time.Duration) { awayGrace = d }(awayGrace)
+	awayGrace = 50 * time.Millisecond
+
+	w := makeWrapper(t, defaultStickyConfig())
+	home := makeEndpoint("home", "http://home:8080")
+	others := []*domain.Endpoint{makeEndpoint("a", "http://a:8080"), makeEndpoint("b", "http://b:8080")}
+	turn := func(eps []*domain.Endpoint) (string, string) {
+		ctx, outcome := injectKey(t.Context(), "k", "session_header")
+		ep, err := w.Select(ctx, eps)
+		require.NoError(t, err)
+		return ep.URLString, outcome.Result
+	}
+
+	_, result := turn([]*domain.Endpoint{home})
+	require.Equal(t, "miss", result)
+
+	took, result := turn(others)
+	assert.Equal(t, "bypass", result)
+	for range 4 {
+		got, _ := turn(others)
+		assert.Equal(t, took, got, "stay with the backend that took over")
+	}
+
+	time.Sleep(2 * awayGrace)
+	got, result := turn(others)
+	assert.Equal(t, took, got)
+	assert.Equal(t, "repin", result)
+
+	got, result = turn(append(others, home))
+	assert.Equal(t, took, got, "the pin moved: the old home no longer has the conversation")
+	assert.Equal(t, "hit", result)
+}

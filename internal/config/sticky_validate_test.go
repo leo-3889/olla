@@ -81,5 +81,5 @@ func TestDefaultConfig_StickyCascadeCoversEverySource(t *testing.T) {
 	// with a body budget big enough to reach past a multi-KB system prompt.
 	require.NoError(t, cfg.Proxy.StickySessions.Validate())
 	assert.Equal(t, []string{"session_header", "first_user_message", "prefix_hash", "auth_header"}, cfg.Proxy.StickySessions.KeySources)
-	assert.Greater(t, cfg.Proxy.StickySessions.KeyScanBytes, cfg.Proxy.StickySessions.PrefixHashBytes)
+	assert.GreaterOrEqual(t, cfg.Proxy.StickySessions.KeyScanBytes, 16<<20, "a longer body gets no key, and agent conversations run to hundreds of KB")
 }

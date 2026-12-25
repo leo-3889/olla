@@ -64,11 +64,13 @@ type Input struct {
 	// its actual model names. Nil when no aliases are configured.
 	AliasResolver *registry.AliasResolver
 
-	// All and Healthy are the endpoint fleet as seen by the repository.
-	// HostEvaluator uses both; ModelEvaluator uses Healthy to test whether a
-	// configured model has at least one healthy host.
-	All     []*domain.Endpoint
-	Healthy []*domain.Endpoint
+	// All and Routable are the endpoint fleet as seen by the repository.
+	// HostEvaluator uses both; ModelEvaluator uses Routable to test whether a
+	// configured model has at least one host. Routable rather than healthy: a
+	// busy endpoint is serving, and counting it as down reported a loaded fleet
+	// as critical.
+	All      []*domain.Endpoint
+	Routable []*domain.Endpoint
 
 	// ProxyStats is the proxy-wide request stats. HostEvaluator uses it for
 	// the success-rate leg; ModelEvaluator ignores it (its success-rate leg is

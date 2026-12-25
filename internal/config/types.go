@@ -289,7 +289,9 @@ type StickySessionConfig struct {
 	// above prefix_hash_bytes or it never reaches the user turn and
 	// contributes nothing. The handler reads max(prefix_hash_bytes,
 	// key_scan_bytes) and restores the body, so this is a per-request copy of
-	// at most this many bytes.
+	// at most this many bytes. A longer body gets no key at all, so keep this at
+	// or above server.request_limits.max_body_size: long conversations are the
+	// ones that gain most from a warm cache.
 	KeyScanBytes int  `yaml:"key_scan_bytes"`
 	Enabled      bool `yaml:"enabled"`
 }

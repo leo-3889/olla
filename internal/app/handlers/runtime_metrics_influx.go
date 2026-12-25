@@ -129,6 +129,13 @@ const tokenDayLayout = "2006-01-02" // nosec G101: date layout, not a credential
 // tracked per field, not per endpoint (see QueueDepthFor).
 const influxFieldQueueDepth = "queue_depth"
 
+// Engines without a queue_depth gauge (llama.cpp, halogen) publish the same
+// admitted count as this pair.
+const (
+	influxFieldRequestsRunning = "requests_running"
+	influxFieldRequestsWaiting = "requests_waiting"
+)
+
 // The token counters the endpoints table integrates per UTC day. Gen and
 // prefill are the two token productions; cached_prompt_tokens_total is the
 // prefix-cached share of the prompt counters. llama.cpp-family engines publish
@@ -163,8 +170,10 @@ type fluxQuerier interface {
 type influxEndpointState struct {
 	newest         time.Time
 	availableSince time.Time
-	// queueAt is lastAt["queue_depth"] captured at assembly: the queue
-	// gauge's OWN sample time. newest is the freshest point of ANY field, and
+	// queueDepth is the engine's admitted count, summed over the models it
+	// serves; nil when it publishes none. See influxSeries.admitted.
+	queueDepth *float64
+	// queueAt is queueDepth's OWN sample time. newest is the freshest point of ANY field, and
 	// on a live engine the throughput fields update every scrape while
 	// queue_depth moves only when the queue moves - gating on newest judged a
 	// days-old queue reading as fresh.
@@ -587,11 +596,13 @@ func (p *influxMetricsProvider) refresh(ctx context.Context) {
 			p.firstSee[name] = since
 		}
 		p.mu.Unlock()
+		queueDepth, queueAt := s.admitted()
 		next[name] = &influxEndpointState{
 			metrics:        metrics,
 			newest:         s.newest,
 			availableSince: since,
-			queueAt:        s.at(influxFieldQueueDepth),
+			queueDepth:     queueDepth,
+			queueAt:        queueAt,
 			cacheAt:        s.at(influxFieldPrefixCacheHitRatio),
 			cacheRatio:     s.last[influxFieldPrefixCacheHitRatio],
 		}
@@ -1184,8 +1195,11 @@ func (a *influxWindowAgg) avg() (float64, bool) {
 
 // influxSeries collects one endpoint's rows across the five queries.
 type influxSeries struct {
-	last      map[string]float64
-	lastAt    map[string]time.Time
+	last   map[string]float64
+	lastAt map[string]time.Time
+	// lastSum adds up the rows of a field's newest scrape: an engine serving
+	// several models writes one row per model.
+	lastSum   map[string]float64
 	gaugeMean map[string]*influxWindowAgg
 	gaugeMax  map[string]*influxWindowAgg
 	// counters holds the RAW cumulative counter points of the statistic window,
@@ -1210,6 +1224,7 @@ func newInfluxSeries() *influxSeries {
 	return &influxSeries{
 		last:      map[string]float64{},
 		lastAt:    map[string]time.Time{},
+		lastSum:   map[string]float64{},
 		gaugeMean: map[string]*influxWindowAgg{},
 		gaugeMax:  map[string]*influxWindowAgg{},
 		counters:  map[string][]counterPoint{},
@@ -1246,6 +1261,24 @@ func (p *influxMetricsProvider) noteLeg(leg string, err error) {
 
 func (s *influxSeries) at(field string) time.Time { return s.lastAt[field] }
 
+// admitted is the number of requests the engine holds (processing plus queued)
+// across the models it serves, with its sample time. Nil when it publishes neither
+// queue_depth nor the running/waiting pair.
+func (s *influxSeries) admitted() (*float64, time.Time) {
+	if at := s.at(influxFieldQueueDepth); !at.IsZero() {
+		return new(s.lastSum[influxFieldQueueDepth]), at
+	}
+	running, waiting := s.at(influxFieldRequestsRunning), s.at(influxFieldRequestsWaiting)
+	if running.IsZero() || waiting.IsZero() {
+		return nil, time.Time{}
+	}
+	at := running
+	if waiting.Before(at) {
+		at = waiting
+	}
+	return new(s.lastSum[influxFieldRequestsRunning] + s.lastSum[influxFieldRequestsWaiting]), at
+}
+
 func (s *influxSeries) absorb(row map[string]any, bucket string) {
 	field, _ := row["_field"].(string)
 	value, ok := influxFloat(row["_value"])
@@ -1257,9 +1290,16 @@ func (s *influxSeries) absorb(row map[string]any, bucket string) {
 		s.newest = at
 	}
 	if bucket == "last" {
-		if prevAt, seen := s.lastAt[field]; !seen || !at.Before(prevAt) {
-			s.last[field], s.lastAt[field] = value, at
+		prevAt, seen := s.lastAt[field]
+		if seen && at.Before(prevAt) {
+			return
 		}
+		if at.Equal(prevAt) {
+			s.lastSum[field] += value
+		} else {
+			s.lastSum[field] = value
+		}
+		s.last[field], s.lastAt[field] = value, at
 		return
 	}
 	if bucket == "counterRaw" {
@@ -1391,8 +1431,8 @@ func (s *influxSeries) pairedQueueAtRunningMax() (time.Time, float64, bool) {
 const loadReaderMaxSampleAge = 90 * time.Second
 
 // QueueDepthFor implements health.LoadReader for load-aware Busy grading
-// under metrics_source influx mode: the freshest sampled queue_depth gauge
-// for the endpoint. States are keyed by endpoint Name (the Influx endpoint
+// under metrics_source influx mode: the freshest admitted count of the
+// endpoint. States are keyed by endpoint Name (the Influx endpoint
 // tag), deleted when an endpoint leaves the tracked set, and "not known" for
 // absent, zero-time, queue-less, or >90s-old QUEUE samples (the queue field's
 // own timestamp, not the endpoint's newest point) - the probe verdict stays
@@ -1404,7 +1444,7 @@ func (p *influxMetricsProvider) QueueDepthFor(endpoint *domain.Endpoint) (float6
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	st := p.states[endpoint.Name]
-	if st == nil || st.queueAt.IsZero() {
+	if st == nil || st.queueDepth == nil {
 		return 0, false
 	}
 	// The QUEUE's own sample time, not the endpoint's newest point: a live
@@ -1414,12 +1454,7 @@ func (p *influxMetricsProvider) QueueDepthFor(endpoint *domain.Endpoint) (float6
 	if p.now().Sub(st.queueAt) > loadReaderMaxSampleAge {
 		return 0, false
 	}
-	for _, m := range st.metrics {
-		if m.Key == runtimeMetricKeyQueueDepth && m.Current != nil {
-			return *m.Current, true
-		}
-	}
-	return 0, false
+	return *st.queueDepth, true
 }
 
 func (s *influxSeries) hasGaugeThroughput() bool {

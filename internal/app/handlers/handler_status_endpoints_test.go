@@ -38,7 +38,7 @@ func (m *mockStatusEndpointRepository) GetHealthy(ctx context.Context) ([]*domai
 func (m *mockStatusEndpointRepository) GetRoutable(ctx context.Context) ([]*domain.Endpoint, error) {
 	routable := make([]*domain.Endpoint, 0)
 	for _, ep := range m.endpoints {
-		if ep.Status == domain.StatusHealthy {
+		if ep.Status.IsRoutable() {
 			routable = append(routable, ep)
 		}
 	}

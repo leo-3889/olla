@@ -304,3 +304,15 @@ func TestStickyKey_AnthropicTopLevelSystemFoldsIntoTheFingerprint(t *testing.T) 
 	keyC, _ := ComputeStickyKey(req, "m", cfg, sameAsBlocks, false)
 	assert.Equal(t, keyB, keyC, "string and [{type:text}] system forms are one prompt")
 }
+
+// "developer" is OpenAI's newer name for the system role. Keying on it put every
+// conversation of one agent on one node.
+func TestStickyKey_DeveloperRoleIsASystemPrompt(t *testing.T) {
+	t.Parallel()
+	key := func(user string) string {
+		k, _ := stickyKeyFromFirstTurn([]byte(`{"messages":[{"role":"developer","content":"SYS"},{"role":"user","content":"`+user+`"}]}`), "m")
+		return k
+	}
+	assert.NotEqual(t, key("one"), key("two"))
+	assert.Equal(t, key("one"), key("one"))
+}

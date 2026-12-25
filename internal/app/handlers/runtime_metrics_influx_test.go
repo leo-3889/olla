@@ -434,9 +434,9 @@ func TestInfluxProviderQueueDepthFor(t *testing.T) {
 
 	// Fresh queue sample: known.
 	provider.states["ep1"] = &influxEndpointState{
-		metrics: []RuntimeMetric{{Key: runtimeMetricKeyQueueDepth, Current: floatPtr(4)}},
-		newest:  now.Add(-30 * time.Second),
-		queueAt: now.Add(-30 * time.Second),
+		queueDepth: floatPtr(4),
+		newest:     now.Add(-30 * time.Second),
+		queueAt:    now.Add(-30 * time.Second),
 	}
 	q, ok := provider.QueueDepthFor(ep)
 	assert.True(t, ok)
@@ -447,9 +447,9 @@ func TestInfluxProviderQueueDepthFor(t *testing.T) {
 	// is exactly the case `newest`-gating let through: throughput refreshes
 	// every scrape while the queue reading sits at its last change.
 	provider.states["ep1"] = &influxEndpointState{
-		metrics: []RuntimeMetric{{Key: runtimeMetricKeyQueueDepth, Current: floatPtr(4)}},
-		newest:  now,
-		queueAt: now.Add(-91 * time.Second),
+		queueDepth: floatPtr(4),
+		newest:     now,
+		queueAt:    now.Add(-91 * time.Second),
 	}
 	_, ok = provider.QueueDepthFor(ep)
 	assert.False(t, ok, "a queue reading older than 90s must not steer routing")
@@ -458,9 +458,9 @@ func TestInfluxProviderQueueDepthFor(t *testing.T) {
 	// aggregate is older (1m-window rows land behind a last() point) - the
 	// queue is current, so it steers.
 	provider.states["ep1"] = &influxEndpointState{
-		metrics: []RuntimeMetric{{Key: runtimeMetricKeyQueueDepth, Current: floatPtr(2)}},
-		newest:  now.Add(-120 * time.Second),
-		queueAt: now.Add(-10 * time.Second),
+		queueDepth: floatPtr(2),
+		newest:     now.Add(-120 * time.Second),
+		queueAt:    now.Add(-10 * time.Second),
 	}
 	q, ok = provider.QueueDepthFor(ep)
 	assert.True(t, ok, "a fresh queue reading steers even when other fields are older")
@@ -1323,4 +1323,28 @@ func TestInfluxProviderTokenDayFieldFailureDropsEverySum(t *testing.T) {
 	assert.Equal(t, int64(4000), pre)
 	// Day 19 has no rows in the fixture at all, so it stays a disclosed
 	// gap; the recovery step is about the sums, not the gap flag.
+}
+
+// One row per served model arrives for the same scrape. Keeping only the last one
+// let an idle model hide the queue of a busy one.
+func TestInfluxSeriesAdmitted(t *testing.T) {
+	const older, scrape = "2026-12-24T21:00:00Z", "2026-12-24T22:00:00Z"
+	admitted := func(rows ...[3]any) *float64 {
+		s := newInfluxSeries()
+		for _, r := range rows {
+			s.absorb(map[string]any{"_field": r[0], "_value": r[1], "_time": r[2]}, "last")
+		}
+		v, _ := s.admitted()
+		return v
+	}
+
+	got := admitted([3]any{"queue_depth", 7.0, older}, [3]any{"queue_depth", 9.0, scrape}, [3]any{"queue_depth", 2.0, scrape}, [3]any{"queue_depth", 0.0, scrape})
+	require.NotNil(t, got)
+	assert.InDelta(t, 11.0, *got, 1e-9, "sum of the models in the newest scrape; an unloaded model is not counted")
+
+	got = admitted([3]any{"requests_running", 4.0, scrape}, [3]any{"requests_waiting", 9.0, scrape})
+	require.NotNil(t, got, "halogen publishes the pair, not queue_depth")
+	assert.InDelta(t, 13.0, *got, 1e-9)
+
+	assert.Nil(t, admitted([3]any{"requests_running", 4.0, scrape}), "half a pair is not a measurement")
 }

@@ -53,10 +53,10 @@ func (e *ModelEvaluator) Mode() string { return ModeModel }
 //
 //nolint:gocognit // precedence table, not incidental logic - see above
 func (e *ModelEvaluator) Evaluate(ctx context.Context, in *Input) *Result {
-	// healthyURL is the set of endpoint URLs currently healthy. A configured
+	// healthyURL is the set of endpoint URLs currently serving. A configured
 	// model is healthy iff at least one of its hosting endpoints is in this set.
-	healthyURL := make(map[string]struct{}, len(in.Healthy))
-	for _, ep := range in.Healthy {
+	healthyURL := make(map[string]struct{}, len(in.Routable))
+	for _, ep := range in.Routable {
 		healthyURL[ep.GetURLString()] = struct{}{}
 	}
 

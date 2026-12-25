@@ -211,6 +211,8 @@ func (p *Prober) probeHealth(ctx context.Context, ep *domain.Endpoint, base stri
 //     generations). Despite the dashboard label, it is NOT a waiting-only gauge.
 //   - vllm:num_requests_running + vllm:num_requests_waiting - the vLLM-shaped
 //     equivalent, summed.
+//   - llamacpp:requests_processing + llamacpp:requests_deferred - the same pair
+//     from llama.cpp and halogen.
 //
 // Values are summed across label series (multi-engine endpoints report one
 // line per engine). Line parsing is deliberately naive (strip labels, parse
@@ -226,7 +228,7 @@ func (p *Prober) probeMetrics(ctx context.Context, ep *domain.Endpoint, base str
 		running float64
 		waiting float64
 	)
-	seenQueue, seenVLLM := false, false
+	seenQueue, seenPair := false, false
 	for line := range strings.SplitSeq(string(body), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -249,19 +251,19 @@ func (p *Prober) probeMetrics(ctx context.Context, ep *domain.Endpoint, base str
 		case "radiance:http_queue_depth":
 			queue += value
 			seenQueue = true
-		case "vllm:num_requests_running":
+		case "vllm:num_requests_running", "llamacpp:requests_processing":
 			running += value
-			seenVLLM = true
-		case "vllm:num_requests_waiting":
+			seenPair = true
+		case "vllm:num_requests_waiting", "llamacpp:requests_deferred":
 			waiting += value
-			seenVLLM = true
+			seenPair = true
 		}
 	}
 
 	switch {
 	case seenQueue:
 		return domain.Load{Active: int(queue), Source: domain.LoadSourceMetrics, Confident: true, SampledAt: p.now()}, true
-	case seenVLLM:
+	case seenPair:
 		return domain.Load{Active: int(running + waiting), Source: domain.LoadSourceMetrics, Confident: true, SampledAt: p.now()}, true
 	default:
 		return domain.Load{}, false

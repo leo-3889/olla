@@ -809,7 +809,7 @@ func TestHealthCheckLoop_CancelledContextAbortsInFlightChecks(t *testing.T) {
 		// Per-tick timeout must also be short so cancellation is observable.
 		checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer checkCancel()
-		checker.performHealthChecks(checkCtx)
+		checker.performHealthChecks(checkCtx).Wait()
 	}()
 
 	// Wait until the check has actually reached the blocking Do() call before
