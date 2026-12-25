@@ -219,6 +219,53 @@ func TestBodyInspector_LargeBodyModelAfterMessages(t *testing.T) {
 	assert.Equal(t, largeBody, string(restored), "full body must be restored after incremental scan")
 }
 
+// TestBodyInspector_ModelScanCeiling pins the JSON model-scan ceiling: "model" placed after
+// image payloads must be found in any body up to 32 MiB, and the
+// body must reach the proxy byte-identical on both sides of the ceiling.
+func TestBodyInspector_ModelScanCeiling(t *testing.T) {
+	const mib = 1024 * 1024
+	const prefix = `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,`
+	const suffix = `"}}]}],"model":"small"}`
+
+	tests := []struct {
+		name  string
+		size  int
+		model string
+	}{
+		{"model past the old 8 MiB ceiling", 8*mib + len(suffix), "small"},
+		{"past the old 16 MiB ceiling", 16*mib + len(suffix), "small"},
+		{"exactly 32 MiB", 32 * mib, "small"},
+		{"model past the ceiling", 32*mib + len(suffix), ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			log, _, err := logger.New(&logger.Config{Level: "error", PrettyLogs: false})
+			require.NoError(t, err)
+			inspector, err := NewBodyInspector(&mockStyledLogger{underlying: log})
+			require.NoError(t, err)
+
+			body := prefix + strings.Repeat("B", tt.size-len(prefix)-len(suffix)) + suffix
+			require.Len(t, body, tt.size)
+			req := &http.Request{
+				Body:          io.NopCloser(strings.NewReader(body)),
+				Header:        make(http.Header),
+				ContentLength: int64(len(body)),
+			}
+			req.Header.Set("Content-Type", "application/json")
+
+			profile := domain.NewRequestProfile("/v1/chat/completions")
+			require.NoError(t, inspector.Inspect(t.Context(), req, profile))
+			assert.Equal(t, tt.model, profile.ModelName)
+
+			restored, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			// Not assert.Equal: a failure would print 32 MiB twice.
+			assert.True(t, body == string(restored), "body must be restored byte-identical")
+		})
+	}
+}
+
 func TestBodyInspector_NoBody(t *testing.T) {
 	ctx := t.Context()
 	logCfg := &logger.Config{Level: "debug", PrettyLogs: false}

@@ -836,7 +836,7 @@ const audioTranscriptionsPathSuffix = "/audio/transcriptions"
 // inspector skips the body (inspectMultipart never reads it), the model field
 // is never extracted, and the request silently takes the default routing
 // chain - live-proven 2026-10-19 as a >8 MB upload landing on halogen-395 and
-// 501ing. proxy.request_limits.max_body_size is 16 MiB, so 8-16 MB uploads
+// 501ing. server.request_limits.max_body_size is larger, so such uploads
 // reach this handler by design; a loud 413 is the honest outcome for a body
 // the gateway provably cannot route.
 //

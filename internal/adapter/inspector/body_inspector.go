@@ -30,10 +30,14 @@ const (
 	// stops as soon as the field is found, so for the common case where "model" appears near
 	// the start only a handful of bytes are consumed. The ceiling exists to bound memory use
 	// when "model" appears after large fields (e.g. a multi-megabyte "messages" array);
-	// 8 MB accommodates typical vision payloads while staying well within practical limits.
+	// OpenAI SDK clients send "messages" before "model", so an image-heavy chat above the
+	// ceiling loses its model name, skips alias resolution and is sent to any endpoint.
+	// 32 MB covers such chats; scanning one to its end takes about half a second. Bodies
+	// between this and server.request_limits.max_body_size (100 MB by default) are still
+	// affected: set that limit to 32 MB or less to refuse them instead.
 	// Requests where "model" is absent or appears beyond this ceiling will not be routed by
 	// model name - capability-based or default routing applies instead.
-	modelScanSize = 8 * 1024 * 1024
+	modelScanSize = 32 * 1024 * 1024
 
 	// peekWindow is the span of leading whitespace examined per step when deciding whether a body is
 	// a JSON object; it is also the bufio size, so it is the only per-request allocation added.
@@ -50,9 +54,8 @@ const (
 	// proven class where a >8 MB transcription upload lands on a text-only
 	// endpoint and 501s. The proxy handler therefore rejects multipart bodies
 	// above this ceiling on the transcription route with 413 (see
-	// handlers.rejectOversizeAudioUpload); proxy.request_limits.max_body_size
-	// (16 MiB) stays deliberately larger, so this is the routing ceiling, not
-	// the gateway's body ceiling.
+	// handlers.rejectOversizeAudioUpload); server.request_limits.max_body_size
+	// is larger, so this is the routing ceiling, not the gateway's body ceiling.
 	MultipartModelScanSize = 8 * 1024 * 1024
 
 	// multipartModelFieldLimit bounds the "model" form field we will read.
