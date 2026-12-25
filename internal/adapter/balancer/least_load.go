@@ -42,8 +42,8 @@ type LeastLoadSelector struct {
 	mu      sync.Mutex
 }
 
-// pendingTTL is a package var so tests can shrink it.
-var pendingTTL = time.Second
+// pendingTTL is how long an attempt that never opens holds its place.
+const pendingTTL = time.Second
 
 // NewLeastLoadSelector builds the selector. A nil tracker behaves like
 // PrioritySelector.

@@ -11,8 +11,8 @@ import (
 
 // othersMaxAge is how long the last reading stands while an engine does not
 // answer. A long prefill can starve an engine's API for more than 100 s, which
-// is when it is busiest. A package var so tests can shrink it.
-var othersMaxAge = 2 * time.Minute
+// is when it is busiest.
+const othersMaxAge = 2 * time.Minute
 
 // connectionCounter reports the requests this gateway has open to an endpoint.
 type connectionCounter interface {

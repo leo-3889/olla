@@ -231,21 +231,30 @@ func TestLeastLoadSelector_ConcurrentBurstNeverExceedsLimit(t *testing.T) {
 
 // An attempt that never opens must not hold its place for ever.
 func TestLeastLoadSelector_PendingLapses(t *testing.T) {
-	defer func(ttl time.Duration) { pendingTTL = ttl }(pendingTTL)
-	pendingTTL = 10 * time.Millisecond
-
 	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
 	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
-	selector := NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{limits: map[string]int{"first": 1, "second": 1}})
-	if got := mustSelect(t, selector, first, second); got.Name != "first" {
-		t.Fatalf("picked %s", got.Name)
-	}
+	selector := NewLeastLoadSelector(NewTestStatsCollector(), &stubTracker{limits: map[string]int{"first": 1, "second": 9}})
+	selector.pending[first.URLString] = []time.Time{time.Now().Add(time.Hour)}
 	if got := mustSelect(t, selector, first, second); got.Name != "second" {
 		t.Fatalf("the pending request fills first: picked %s", got.Name)
 	}
-	time.Sleep(30 * time.Millisecond)
+	selector.pending[first.URLString] = []time.Time{time.Now().Add(-time.Millisecond)}
 	if got := mustSelect(t, selector, first, second); got.Name != "first" {
 		t.Fatalf("the lapsed request still holds its place: picked %s", got.Name)
+	}
+}
+
+// Opening one request settles one pending place, not those of the others.
+func TestLeastLoadSelector_OpeningSettlesOnePending(t *testing.T) {
+	first := createPriorityEndpoint("first", 11434, domain.StatusHealthy, 100)
+	second := createPriorityEndpoint("second", 11435, domain.StatusHealthy, 95)
+	stats := NewTestStatsCollector()
+	selector := NewLeastLoadSelector(stats, &stubTracker{stats: stats, limits: map[string]int{"first": 2, "second": 9}})
+	mustSelect(t, selector, first, second)
+	mustSelect(t, selector, first, second)
+	selector.IncrementConnections(first)
+	if got := mustSelect(t, selector, first, second); got.Name != "second" {
+		t.Fatalf("first holds one open and one pending request of 2: picked %s", got.Name)
 	}
 }
 

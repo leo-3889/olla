@@ -84,7 +84,7 @@ func TestTracker_KeepsLastReadingWhileEngineIsSilent(t *testing.T) {
 	engine.total.Store(6)
 	tr.poll(t.Context(), []*domain.Endpoint{ep})
 	engine.down.Store(true)
-	now = now.Add(othersMaxAge - time.Second)
+	now = now.Add(2*time.Minute - time.Second)
 	tr.poll(t.Context(), []*domain.Endpoint{ep})
 	if got := tr.Load(ep); got != 6 {
 		t.Fatalf("load = %d while the engine is silent, want the last 6", got)
@@ -93,6 +93,23 @@ func TestTracker_KeepsLastReadingWhileEngineIsSilent(t *testing.T) {
 	own.n.Store(1)
 	if got := tr.Load(ep); got != 1 {
 		t.Fatalf("load = %d after the reading expired, want our own 1", got)
+	}
+}
+
+// A request of ours that opens while the engine is being read is in its total, so
+// it must not be taken for one of another client.
+func TestTracker_OwnRequestOpenedDuringRead(t *testing.T) {
+	own := &fakeOwn{}
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		own.n.Add(1)
+		fmt.Fprint(w, `{"in_flight":5}`)
+	}))
+	defer engine.Close()
+	ep := &domain.Endpoint{URLString: engine.URL, Status: domain.StatusHealthy}
+	tr := NewTracker(testConfig(), 8, own)
+	tr.poll(t.Context(), []*domain.Endpoint{ep})
+	if got := tr.Load(ep); got != 5 {
+		t.Fatalf("load = %d, want the 5 the engine reported", got)
 	}
 }
 
@@ -141,14 +158,19 @@ func TestTracker_StartPollsAndStopEnds(t *testing.T) {
 		polls.Add(1)
 		return []*domain.Endpoint{ep}, nil
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	for (polls.Load() < 3 || !tr.Busy(ep)) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				tr.Stop()
+				t.Fatalf("%s after %d polls", what, polls.Load())
+			}
+		}
 	}
+	waitFor("not busy", func() bool { return tr.Busy(ep) && polls.Load() > 5 })
+	engine.total.Store(0)
+	waitFor("still busy", func() bool { return !tr.Busy(ep) })
 	tr.Stop()
-	if !tr.Busy(ep) || polls.Load() < 3 {
-		t.Fatalf("busy = %v after %d polls", tr.Busy(ep), polls.Load())
-	}
 	n := polls.Load()
 	time.Sleep(40 * time.Millisecond)
 	if polls.Load() != n {
